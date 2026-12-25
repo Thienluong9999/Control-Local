@@ -6,7 +6,9 @@ param(
 $ErrorActionPreference = "Stop"
 
 if ([string]::IsNullOrWhiteSpace($ExePath)) {
-    $ExePath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\build\cl_elevated.exe"))
+    $portable = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\cl_elevated.exe"))
+    $built = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\build\cl_elevated.exe"))
+    $ExePath = if (Test-Path $portable) { $portable } else { $built }
 }
 
 if (-not (Test-Path $ExePath)) {

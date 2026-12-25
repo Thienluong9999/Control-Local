@@ -109,9 +109,6 @@ std::filesystem::path project_root() {
         if (!cur.has_parent_path() || cur.parent_path() == cur) break;
         cur = cur.parent_path();
     }
-    if (std::filesystem::exists("D:\\Control Local\\config\\rules.json")) {
-        return "D:\\Control Local";
-    }
     return dir;
 }
 

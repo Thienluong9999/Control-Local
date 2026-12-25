@@ -15,7 +15,9 @@ if ($Disable) {
 }
 
 if ([string]::IsNullOrWhiteSpace($ExePath)) {
-    $ExePath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\build\cl_daemon.exe"))
+    $portable = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\cl_daemon.exe"))
+    $built = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\build\cl_daemon.exe"))
+    $ExePath = if (Test-Path $portable) { $portable } else { $built }
 }
 
 if (-not (Test-Path $ExePath)) {

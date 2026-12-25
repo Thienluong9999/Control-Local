@@ -26,9 +26,10 @@ Control Local/
 │   ├── rules.json                   # Runtime thresholds & polling intervals
 │   └── safety_allowlist.json        # Allowlisted services & Anti-Cheat deny-list
 ├── scripts/
-│   ├── build.ps1                    # CMake + MSVC Release/Debug builder
+│   ├── build.ps1                    # CMake + MSVC Release/Debug builder (static /MT CRT)
 │   ├── install_elevated_task.ps1    # 1-time UAC setup for ControlLocalElevated
-│   └── set_autostart.ps1            # Enable/disable HKCU Run auto-start for cl_daemon.exe
+│   ├── set_autostart.ps1            # Enable/disable HKCU Run auto-start for cl_daemon.exe
+│   └── package_release.ps1          # Package standalone portable Release .zip
 ├── src/
 │   ├── common/                      # Shared types, config loader, IPC, storage_match.hpp, Win32 helpers
 │   ├── controllers/                 # 8 IHwController implementations + registry
