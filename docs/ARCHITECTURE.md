@@ -1,0 +1,166 @@
+# Control Local — System Architecture
+
+This document describes the runtime architecture, privilege boundaries, IPC contract, safety model, embedded ML engine, Local AI bridge, and Storage/Search subsystem of **Control Local**.
+
+---
+
+## 1. 3-Process Architecture & Privilege Boundaries
+
+Control Local is intentionally split into three small native C++20 executables to minimize idle RAM, keep the dGPU completely idle, and isolate elevated privileges:
+
+```mermaid
+flowchart TB
+    subgraph USER_UI["cl_ui.exe (User-Mode, On-Demand, Intel iGPU)"]
+        DASH["DX11 + Dear ImGui Dashboard\n7 Tabs (exits on close -> 0 MB RAM)"]
+    end
+
+    subgraph USER_DAEMON["cl_daemon.exe (User-Mode, Persistent, ~6-10 MB RAM, 0 MiB VRAM)"]
+        IPC["Named Pipe IPC Server\n\\\\.\\pipe\\ControlLocalIPC"]
+        TEL["Telemetry (Win32 + PDH + DXGI + NVML)"]
+        ML["Tiny-ML Gatekeeper\n16-Feature GBDT (zero Python)"]
+        SAFE["SafetyGuard\n3-Tier + Immutable Deny-Lists + Audit/Rollback"]
+        REG["ControllerRegistry\n8 IHwController Implementations"]
+        SCAN["StorageScanner\nParallel FindFirstFileExW + 3-Stage CNG SHA-256"]
+        AI["AiBridge (Manual / Wake Only)\nGBNF Grammar + Kill-on-Close Job Object"]
+        HUD["System Tray + Mini Hardware Bar (Ctrl+Alt+H)"]
+    end
+
+    subgraph ELEV["cl_elevated.exe (Scheduled Task, On-Demand, Zero Persistent RAM)"]
+        ALLOW["Strictly Allowlisted Commands:\n1. purge-standby\n2. service start|stop (allowlisted only)\n3. storage-deep-scan (READ-ONLY NTFS MFT / FindFirstFileExW)"]
+    end
+
+    DASH <-->|"4-byte LE framed JSON"| IPC
+    IPC --> SAFE
+    IPC --> SCAN
+    IPC --> AI
+    TEL --> ML
+    ML --> SAFE
+    AI --> SAFE
+    SAFE --> REG
+    REG -.->|"elevated_req.json + nonce"| ALLOW
+    SCAN -.->|"READ-ONLY deep scan / MFT search"| ALLOW
+    ALLOW -.->|"elevated_res.json / elevated_scan_out.json"| REG
+```
+
+### Privilege Guarantees
+| Binary | Privilege | Lifetime | Storage Access |
+|---|---|---|---|
+| `cl_daemon.exe` | Standard User | Persistent (background) | User-mode read + `origin == "user"` only delete via `SafetyGuard` |
+| `cl_ui.exe` | Standard User | On-demand (closes cleanly) | None directly (IPC client only) |
+| `cl_elevated.exe` | Highest (1-time Scheduled Task) | Runs 1 command & exits | **Strictly READ-ONLY** (`GENERIC_READ` + `FSCTL_ENUM_USN_DATA`, zero user-file deletion APIs; only consumes its own `data/elevated_req.json` nonce file) |
+
+---
+
+## 2. Named Pipe IPC Protocol
+
+- **Pipe Name:** `\\.\pipe\ControlLocalIPC`
+- **Framing:** `[uint32_t length_le][UTF-8 JSON payload]`
+- **Frame Bounds:** `1 <= length_le <= 524,288` bytes (512 KB hard cap)
+- **Request Shape:** `{"cmd": "<name>", "payload": { ... }}`
+- **Response Shape:** `{"ok": bool, "error": string, "data": { ... }}`
+
+### Command Table
+
+| Command | Purpose |
+|---|---|
+| `get_snapshot` | Returns compact 1 Hz telemetry, mode, ML decision, pending proposals, and recent audit summary |
+| `execute_action` | Submits an `ActionRequest` through `SafetyGuard` -> `ControllerRegistry` |
+| `set_mode` | Switches `OperatingMode` (`auto`, `gaming`, `ai_coding`, `eco`, `manual_pause`) |
+| `approve_proposal` | Executes a queued Tier-2 `PendingProposal` by `proposal_id` |
+| `reject_proposal` | Dismisses a queued Tier-2 proposal |
+| `rollback_action` | Reverses an audited action via its `rollback_token` |
+| `pin_app` / `unpin_app` | Marks/unmarks an executable as `user_pinned` |
+| `toggle_hud` | Shows/hides the Mini Hardware Bar (`Ctrl+Alt+H`) |
+| `retrain_ml` | Launches offline GBDT retraining (`tools/train_gatekeeper.py`) |
+| `update_rules` | Updates and persists `config/rules.json` thresholds |
+| `query_extras` | Queries GPU prefs, HKCU startup apps, allowlisted services, AI profiles, and task status |
+| `save_ai_profiles` | Saves user Local AI & extension profiles to gitignored `config/ai_profiles.local.json` |
+| `trigger_ai_classify` | Runs the on-demand classifier for ambiguous running processes |
+| `storage_scan_start` | Starts an async background storage scan (`quick_junk`, `large_files`, `duplicates`, `custom_folder`, `admin_deep_scan`) |
+| `storage_search` | Runs fast file search (multi-token, glob, `ext:`, size/age filters, optional read-only admin MFT) |
+| `storage_scan_status` | Polls scan/search progress, bounded candidates (`<= 200`), and duplicate groups (`<= 50`) |
+| `storage_scan_cancel` | Immediately cancels an active scan and trims daemon working set |
+| `storage_ai_analyze` | **Manual only:** sends top `<= 20` ambiguous storage candidates to the configured tool-calling GGUF model |
+
+---
+
+## 3. `IHwController` Registry & 8 Controllers
+
+All actions route through `ControllerRegistry` (`src/controllers/controller_registry.hpp`). Each controller implements `id()`, `supported_actions()`, `execute(req)`, and `rollback(token)`.
+
+| # | Controller ID | File | Key Actions |
+|---|---|---|---|
+| 1 | `gpu` | `gpu_routing_ctrl.cpp` | `set_gpu_pref`, `scan_game_dir`, `list_gpu_prefs` |
+| 2 | `local_ai` | `local_ai_ctrl.cpp` | `start_profile`, `stop_ai`, `status`, `list_profiles` |
+| 3 | `memory` | `memory_ctrl.cpp` | `trim_process`, `trim_background_apps`, `purge_standby` |
+| 4 | `power` | `power_ctrl.cpp` | `set_plan`, `set_transparency` |
+| 5 | `service` | `service_ctrl.cpp` | `start_service`, `stop_service`, `query_services` (allowlisted only) |
+| 6 | `bg_apps` | `background_ctrl.cpp` | `set_eco_qos`, `pause_bg_group`, `restore_bg_group`, `set_bg_policy`, `list_startup_apps`, `toggle_startup_app`, `kill_process` |
+| 7 | `thermal` | `thermal_ctrl.cpp` | `check_thermal`, `thermal_protect` |
+| 8 | `storage` | `storage_ctrl.cpp` | `delete_paths` (`origin == "user"` only, Recycle Bin default / confirmed Permanent Delete), `open_in_explorer` |
+
+---
+
+## 4. `SafetyGuard` 3-Tier Security Model
+
+`SafetyGuard` (`src/daemon/safety_guard.hpp`) sits in front of every action execution:
+
+- **Tier 0 (`Tier0Auto`):** Safe, non-destructive actions (queries, working-set trim, EcoQoS, power plan, transparency).
+- **Tier 1 (`Tier1AutoNotify`):** Reversible or user-visible changes (standby purge, start/stop Local AI, pause/restore background group, thermal alert).
+- **Tier 2 (`Tier2RequireApproval`):** Sensitive changes requiring explicit user confirmation (GPU preference change, background policy change, startup toggle, process kill, `storage/delete_paths`).
+- **Blocked (`Blocked`):** Unconditionally rejected.
+
+### Immutable Protections
+1. **Process & Anti-Cheat Deny-Lists:** System critical binaries and Anti-Cheat engines (`vgc.exe`, `vgtray.exe`, `EasyAntiCheat.exe`, `EasyAntiCheat_EOS.exe`, `BEService.exe`, `SGuard64.exe`, `SGuardSvc64.exe`, prefix `ACE-Guard*`) can never be killed, trimmed, or mutated.
+2. **Foreground & `user_pinned` Protection:** The active foreground app and any app marked `user_pinned` are exempt from automated changes.
+3. **`ManualPause` Mode:** Halts automated interventions while keeping telemetry and manual user controls available.
+4. **Storage Path Deny-List (`is_path_safe_to_delete`):** Canonicalizes paths (`GetFullPathNameW`), rejects empty strings, drive roots (`C:\`, `D:\`), UNC/device paths, `..` traversal, and symlinks/reparse points (`FILE_ATTRIBUTE_REPARSE_POINT`). Blocks `C:\Windows` (except inside `C:\Windows\Temp`), `Program Files`, `Program Files (x86)`, `ProgramData\Microsoft`, `Recovery`, `Boot`, `$Recycle.Bin`, `System Volume Information`, `.ssh`, `.gnupg`, `.aws`, `.git`, Control Local's own folder, active executables, and `user_pinned` app paths.
+5. **User-Only Deletion Gate:** `storage/delete_paths` is unconditionally `Blocked` if `origin != "user"`. Permanent deletion additionally requires `permanent == true && confirm_permanent == true`.
+6. **Audit & Rollback:** Every action is appended to `logs/audit.jsonl` with timestamp, origin, tier, reason, result, and optional `rollback_token`.
+
+---
+
+## 5. Tiny-ML 16-Feature GBDT Engine
+
+`TinyGatekeeper` (`src/daemon/tiny_ml.hpp`) runs a compact pure-C++ Gradient Boosted Decision Tree loaded from `config/gatekeeper_model.json` (< 1 ms inference, zero Python runtime):
+
+- **4 Output Classes:** `IDLE_NOOP`, `RULE_ACTION`, `WAKE_AI_CLASSIFY`, `SELF_SHED`.
+- **16 Input Features (`f0..f15`):**
+  - `f0` `cpu_pct`, `f1` `ram_used_pct`, `f2` `ram_free_gb`, `f3` `ram_delta_30s_gb`
+  - `f4` `rtx_vram_used_mb`, `f5` `rtx_vram_free_mb`, `f6` `rtx_gpu_util_pct`, `f7` `rtx_temp_c`
+  - `f8` `is_fullscreen`, `f9` `fg_app_class`, `f10` `unknown_heavy_count`, `f11` `ai_running`
+  - `f12` `ai_idle_mins`, `f13` `on_battery`, `f14` `bg_heavy_ram_gb`, `f15` `manual_pause_mode`
+- **Telemetry Logging:** 5 MB rotating CSV; user-confirmed corrections are written as Gold Labels (`weight = 5.0`).
+- **Safety Regression Suite:** `tests/test_safety_guard.cpp` verifies core SafetyGuard invariants across 17 regression scenarios.
+
+---
+
+## 6. On-Demand Local AI Bridge
+
+`AiBridge` (`src/daemon/ai_bridge.hpp`) spawns the configured local `llama-server.exe` only when explicitly needed:
+
+- **Process Containment:** Launched inside a Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Once the single classification/advice request finishes (or on error/timeout/cancel), the server is terminated immediately -> **0 MiB retained VRAM**.
+- **Strict GBNF Grammars:**
+  - `config/tool_grammar.gbnf`: constrains process classification and action proposals.
+  - `config/storage_grammar.gbnf`: constrains storage advice to `{"items": [{"id", "risk": "safe"|"review"|"keep", "reason_short", "confidence"}]}`.
+- **Model Guidance:** Tested with **Spark-X 2.6 4B**. Any compact **3B–8B tool-calling / JSON-instruction** GGUF model is recommended over pure coding models.
+
+---
+
+## 7. Storage Scanner & Fast File Search Design
+
+`StorageScanner` (`src/daemon/storage_scanner.hpp`) enforces strict memory and disk budgets:
+
+- **Zero Persistent Disk Index:** Nothing is written to SSD/HDD as a background search database.
+- **Parallel Walker:** Up to 4 worker threads using `FindFirstFileExW` (`FindExInfoBasic | FIND_FIRST_EX_LARGE_FETCH`) at `THREAD_PRIORITY_BELOW_NORMAL` / `THREAD_MODE_BACKGROUND_BEGIN`. Early pruning skips reparse points, `$Recycle.Bin`, `System Volume Information`, `C:\Windows\WinSxS`, `C:\Windows\System32`, and `.git`.
+- **Bounded Heaps:** Results are capped via bounded min-heaps (`<= 200` candidates, `<= 50` duplicate groups) for `< 4 MB` peak RAM regardless of drive size.
+- **Fast Search Matcher:** Supports space-separated multi-token AND, iterative wildcard globs (`*`, `?`), inline filters (`ext:`, `>size`, `<size`, `>days`), 64-bit ASCII presence bitmask pre-filtering, and exact/prefix/word-boundary/substring ranking.
+- **Ephemeral Session Cache:** Optional in-RAM cache strictly capped at **`<= 8 MB`** and **`<= 30s` TTL**; auto-purged on idle/cancel with `EmptyWorkingSet`.
+- **3-Stage Exact Duplicate Engine:**
+  1. Group by exact `uint64_t` file size (unique sizes discarded with 0 disk reads).
+  2. Partial 64-bit FNV-1a hash of the first 16 KB + last 16 KB (max 32 KB read per candidate).
+  3. Streaming full **SHA-256 via Windows CNG (`bcrypt.dll`)** using `FILE_FLAG_SEQUENTIAL_SCAN` and a single reusable 256 KB buffer.
+- **Read-Only Admin Deep Scan (`cl_elevated.exe`):**
+  - **Filename Search:** Opens volume `\\.\<Drive>:` with `GENERIC_READ` and enumerates NTFS MFT via `FSCTL_ENUM_USN_DATA` (with fallback to elevated `FindFirstFileExW` on non-NTFS volumes). Calls `GetFileAttributesExW` only on the top `<= 200` matched paths.
+  - **Size / Junk / Large Scan:** Uses elevated parallel `FindFirstFileExW` because `WIN32_FIND_DATAW` returns size and timestamp in one batched syscall.
+  - Writes compact JSON (`< 128 KB`) matching the request `nonce` and exits immediately.

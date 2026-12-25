@@ -1,0 +1,21 @@
+{
+  "ram_warn_gb": 15.5,
+  "ram_critical_gb": 20.5,
+  "self_shed_ram_free_gb": 2.5,
+  "self_shed_gpu_util_pct": 85.0,
+  "self_shed_gpu_sustain_sec": 5,
+  "self_shed_hysteresis_sec": 15,
+  "thermal_warn_c": 83.0,
+  "thermal_sustain_sec": 10,
+  "thermal_auto_stop_ai": false,
+  "ai_auto_idle_mins": 20.0,
+  "ai_stop_on_battery": true,
+  "auto_trim_bg_on_ram_critical": true,
+  "bg_trim_min_mb": 40.0,
+  "wake_ai_min_ram_free_gb": 5.0,
+  "wake_ai_min_vram_free_mb": 3100.0,
+  "proposal_timeout_sec": 60,
+  "poll_interval_normal_ms": 1000,
+  "poll_interval_shed_ms": 5000,
+  "hud_auto_hide_fullscreen": true
+}

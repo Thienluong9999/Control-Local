@@ -1,0 +1,1024 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <psapi.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <filesystem>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "common/config.hpp"
+#include "common/ipc.hpp"
+#include "common/types.hpp"
+#include "common/win_utils.hpp"
+#include "controllers/controller_registry.hpp"
+#include "daemon/ai_bridge.hpp"
+#include "daemon/app_profiler.hpp"
+#include "daemon/safety_guard.hpp"
+#include "daemon/storage_scanner.hpp"
+#include "daemon/telemetry_nvml.hpp"
+#include "daemon/telemetry_win.hpp"
+#include "daemon/tiny_ml.hpp"
+#include "daemon/tray_and_hud.hpp"
+
+namespace {
+
+using namespace cl;
+
+// Strict lock order: state_mtx -> profiles_mtx -> safety_mtx
+// Never hold any lock across WinHTTP, IPC, process spawn, or disk flushes.
+struct DaemonApp {
+    AppConfigBundle cfg;
+    std::filesystem::path model_path;
+    std::filesystem::path csv_path;
+    std::filesystem::path profiles_path;
+    std::filesystem::path audit_path;
+    std::filesystem::path paused_path;
+
+    std::unique_ptr<AppProfiler> profiler;
+    TinyGatekeeper ml;
+    std::unique_ptr<SafetyGuard> safety;
+    ControllerRegistry registry;
+    std::unique_ptr<AiBridge> ai_bridge;
+    StorageScanner storage_scanner;
+    ipc::IpcServer ipc_server;
+    TrayAndHud tray;
+
+    std::mutex state_mtx;
+    TelemetrySnapshot telemetry;
+    std::vector<ProcessInfo> top_processes;
+    MlDecision ml_decision;
+    OperatingMode active_mode = OperatingMode::Auto;
+    bool elevated_task_installed = false;
+    bool retrain_in_progress = false;
+    std::string last_retrain_status = "idle";
+    bool bg_group_paused = false;
+
+    std::atomic<bool> stop_flag{false};
+    std::thread worker_thread;
+    std::mutex bg_jobs_mtx;
+    std::condition_variable bg_jobs_cv;
+    size_t active_bg_jobs = 0;
+
+    // Hysteresis tracking (worker thread only)
+    int64_t gpu_high_since_ms = 0;
+    int64_t thermal_high_since_ms = 0;
+    int64_t shed_clear_since_ms = 0;
+    bool self_shed_active = false;
+    int64_t last_auto_trim_ms = 0;
+    int64_t last_thermal_alert_ms = 0;
+    int64_t last_self_trim_ms = 0;
+    int64_t last_profile_save_ms = 0;
+    int64_t last_proc_poll_ms = 0;
+    int64_t last_task_check_ms = 0;
+    int64_t last_spark_ms = 0;
+    MlClass last_logged_class = MlClass::IdleNoop;
+
+    ActionResult run_elevated(const std::string& cmd, const nlohmann::json& extra) {
+        if (!win::is_elevated_task_installed()) {
+            return {false, false, "", "Elevated task 'ControlLocalElevated' is not installed. Run scripts/install_elevated_task.ps1 once.", ""};
+        }
+        std::string nonce = win::generate_id("elv");
+        nlohmann::json req = extra.is_object() ? extra : nlohmann::json::object();
+        req["cmd"] = cmd;
+        req["nonce"] = nonce;
+        req["timestamp_ms"] = win::now_epoch_ms();
+
+        auto req_path = cfg.root / "data" / "elevated_req.json";
+        auto res_path = cfg.root / "data" / "elevated_res.json";
+        DeleteFileW(res_path.c_str());
+        if (!win::write_json_file_atomic(req_path, req)) {
+            return {false, false, "", "Failed to write elevated request file", ""};
+        }
+        if (!win::trigger_elevated_task()) {
+            DeleteFileW(req_path.c_str());
+            return {false, false, "", "Failed to trigger ControlLocalElevated task", ""};
+        }
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (auto res_opt = win::read_json_file(res_path)) {
+                if (res_opt->value("nonce", "") == nonce) {
+                    bool ok = res_opt->value("ok", false);
+                    std::string msg = res_opt->value("message", "");
+                    DeleteFileW(res_path.c_str());
+                    return {ok, false, "", msg, ""};
+                }
+            }
+            Sleep(100);
+        }
+        return {false, false, "", "Timed out waiting for cl_elevated response", ""};
+    }
+
+    bool init() {
+        cfg.root = win::project_root();
+        cfg = load_config_bundle(cfg.root);
+        model_path = cfg.root / "config" / "gatekeeper_model.json";
+        csv_path = cfg.root / "data" / "telemetry.csv";
+        profiles_path = cfg.root / "data" / "app_profiles.json";
+        audit_path = cfg.root / "logs" / "audit.jsonl";
+        paused_path = cfg.root / "data" / "paused_apps.json";
+
+        profiler = std::make_unique<AppProfiler>(profiles_path);
+        profiler->load();
+
+        ml.load_model(model_path);
+
+        safety = std::make_unique<SafetyGuard>(audit_path, cfg.allowlist, cfg.actions, profiler.get());
+        safety->update_timeout_sec(cfg.rules.proposal_timeout_sec);
+
+        auto ctx = std::make_shared<ControllerContext>();
+        ctx->root = cfg.root;
+        ctx->allowlist = cfg.allowlist;
+        ctx->is_user_pinned = [this](const std::string& exe) { return profiler->is_user_pinned(exe); };
+        ctx->is_protected_process = [this](uint32_t pid, const std::string& exe, bool for_kill) {
+            uint32_t fg_pid = 0;
+            std::string fg_exe;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                fg_pid = telemetry.fg_pid;
+                fg_exe = telemetry.fg_exe_path;
+            }
+            return safety->is_protected_process(pid, exe, fg_pid, fg_exe, for_kill);
+        };
+        ctx->get_profile_bg_policy = [this](const std::string& exe) {
+            return profiler->get_bg_policy(exe);
+        };
+        ctx->set_profile_bg_policy = [this](const std::string& exe, const std::string& policy, const std::string& origin, std::string& err) {
+            return profiler->set_bg_policy(exe, policy, origin, err);
+        };
+        ctx->list_processes = [this]() {
+            std::lock_guard<std::mutex> lk(state_mtx);
+            return top_processes;
+        };
+        ctx->get_telemetry = [this]() {
+            std::lock_guard<std::mutex> lk(state_mtx);
+            return telemetry;
+        };
+        ctx->get_rules = [this]() {
+            std::lock_guard<std::mutex> lk(state_mtx);
+            return cfg.rules;
+        };
+        ctx->get_ai_profiles = [this]() {
+            std::lock_guard<std::mutex> lk(state_mtx);
+            return cfg.ai_profiles;
+        };
+        ctx->run_elevated = [this](const std::string& cmd, const nlohmann::json& extra) {
+            return run_elevated(cmd, extra);
+        };
+        ctx->is_path_safe_to_delete = [this](const std::string& raw_path, std::string& out_reason) {
+            return safety->is_path_safe_to_delete(raw_path, out_reason);
+        };
+        ctx->notify_alert = [this](const std::string& msg) {
+            tray.show_notification("Control Local Alert", msg);
+        };
+
+        registry.register_controller(make_gpu_routing_controller(ctx));
+        registry.register_controller(make_local_ai_controller(ctx));
+        registry.register_controller(make_memory_controller(ctx));
+        registry.register_controller(make_power_plan_controller(ctx));
+        registry.register_controller(make_service_controller(ctx));
+        registry.register_controller(make_background_apps_controller(ctx));
+        registry.register_controller(make_thermal_guard_controller(ctx));
+        registry.register_controller(make_storage_controller(ctx));
+
+        storage_scanner.set_elevated_callback([this](const nlohmann::json& extra) {
+            ElevatedStorageCallbackResult out;
+            auto scan_out_path = cfg.root / "data" / "elevated_scan_out.json";
+            DeleteFileW(scan_out_path.c_str());
+
+            if (!win::is_elevated_task_installed()) {
+                out.ok = false;
+                out.message = "Elevated task 'ControlLocalElevated' is not installed. Run scripts/install_elevated_task.ps1 once.";
+                return out;
+            }
+            std::string nonce = win::generate_id("scan");
+            nlohmann::json req = extra.is_object() ? extra : nlohmann::json::object();
+            req["cmd"] = "storage-deep-scan";
+            req["nonce"] = nonce;
+            req["timestamp_ms"] = win::now_epoch_ms();
+
+            auto req_path = cfg.root / "data" / "elevated_req.json";
+            auto res_path = cfg.root / "data" / "elevated_res.json";
+            DeleteFileW(res_path.c_str());
+            if (!win::write_json_file_atomic(req_path, req)) {
+                out.ok = false;
+                out.message = "Failed to write elevated scan request";
+                return out;
+            }
+            if (!win::trigger_elevated_task()) {
+                DeleteFileW(req_path.c_str());
+                out.ok = false;
+                out.message = "Failed to trigger ControlLocalElevated task";
+                return out;
+            }
+
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(25);
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (auto sout = win::read_json_file(scan_out_path)) {
+                    if (sout->value("nonce", "") == nonce) {
+                        out.ok = sout->value("ok", false);
+                        out.message = sout->value("message", "");
+                        out.used_admin_mft = sout->value("used_admin_mft", false);
+                        out.files_scanned = sout->value("files_scanned", uint64_t{0});
+                        out.dirs_scanned = sout->value("dirs_scanned", uint64_t{0});
+                        out.elapsed_ms = sout->value("elapsed_ms", uint64_t{0});
+                        if (auto it = sout->find("candidates"); it != sout->end() && it->is_array()) {
+                            try { out.candidates = it->get<std::vector<StorageCandidate>>(); } catch (...) {}
+                        }
+                        DeleteFileW(scan_out_path.c_str());
+                        DeleteFileW(res_path.c_str());
+                        return out;
+                    }
+                }
+                Sleep(100);
+            }
+            out.ok = false;
+            out.message = "Timed out waiting for elevated read-only scan";
+            return out;
+        });
+
+        ai_bridge = std::make_unique<AiBridge>(cfg.root, safety.get(), profiler.get());
+        elevated_task_installed = win::is_elevated_task_installed();
+
+        auto paused = win::read_json_file(paused_path);
+        bg_group_paused = paused && paused->is_array() && !paused->empty();
+
+        // Start IPC server
+        ipc_server.start([this](const std::string& cmd, const nlohmann::json& payload) {
+            return handle_ipc(cmd, payload);
+        });
+
+        // Start Tray + Mini Hardware Bar
+        TrayCallbacks tcb;
+        tcb.on_set_mode = [this](OperatingMode m) { set_mode(m); };
+        tcb.on_trim_ram = [this]() {
+            ActionRequest r{"memory", "trim_background_apps", "", nlohmann::json::object(), "user", "Tray/HUD Trim"};
+            submit_action(r);
+        };
+        tcb.on_stop_ai = [this]() {
+            ActionRequest r{"local_ai", "stop_ai", "", nlohmann::json::object(), "user", "Tray/HUD Stop AI"};
+            submit_action(r);
+        };
+        tcb.on_toggle_bg_pause = [this]() {
+            bool paused_now = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                paused_now = bg_group_paused;
+            }
+            ActionRequest r{"bg_apps", paused_now ? "restore_bg_group" : "pause_bg_group", "", nlohmann::json::object(), "user", "Tray/HUD Bg Toggle"};
+            auto res = submit_action(r);
+            if (res.ok) {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                bg_group_paused = !paused_now;
+            }
+        };
+        tcb.on_open_ui = [this]() { launch_ui(""); };
+        tcb.on_open_approvals = [this]() { launch_ui("--tab=approvals"); };
+        tcb.on_start_game_mode = [this]() { set_mode(OperatingMode::Gaming); };
+        tcb.on_start_ai_mode = [this]() { set_mode(OperatingMode::AiCoding); };
+        tcb.on_quit = [this]() { tray.request_quit(); };
+        tray.init(GetModuleHandleW(nullptr), std::move(tcb));
+
+        worker_thread = std::thread([this]() { telemetry_loop(); });
+        return true;
+    }
+
+    void shutdown() {
+        storage_scanner.cancel();
+        storage_scanner.wait_idle();
+        storage_scanner.purge_session_cache();
+        stop_flag.store(true);
+        if (worker_thread.joinable()) worker_thread.join();
+        ipc_server.stop();
+        {
+            std::unique_lock<std::mutex> lk(bg_jobs_mtx);
+            bg_jobs_cv.wait(lk, [this]() { return active_bg_jobs == 0; });
+        }
+        if (profiler) profiler->save();
+    }
+
+    void launch_ui(const std::string& extra_args = "") {
+        auto ui_exe = win::exe_dir() / L"cl_ui.exe";
+        if (!std::filesystem::exists(ui_exe)) {
+            tray.show_notification("Control Local", "cl_ui.exe not built yet.");
+            return;
+        }
+        std::wstring cmd = L"\"" + ui_exe.wstring() + L"\"";
+        if (!extra_args.empty()) {
+            cmd += L" " + win::utf8_to_wide(extra_args);
+        }
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, win::exe_dir().c_str(), &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
+
+    static void close_ui_gracefully() {
+        auto pids = win::find_pids_by_name("cl_ui.exe");
+        if (pids.empty()) return;
+        for (uint32_t pid : pids) {
+            struct CloseCtx { uint32_t pid; } cc{pid};
+            EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+                auto* c = reinterpret_cast<CloseCtx*>(lp);
+                DWORD wpid = 0;
+                GetWindowThreadProcessId(hwnd, &wpid);
+                if (wpid == c->pid) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(&cc));
+        }
+        for (int i = 0; i < 10; ++i) {
+            if (win::find_pids_by_name("cl_ui.exe").empty()) return;
+            Sleep(100);
+        }
+        win::kill_processes_by_name_fast("cl_ui.exe");
+    }
+
+    ActionResult submit_action(const ActionRequest& req) {
+        OperatingMode mode;
+        uint32_t fg_pid = 0;
+        std::string fg_exe;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx);
+            mode = active_mode;
+            fg_pid = telemetry.fg_pid;
+            fg_exe = telemetry.fg_exe_path;
+        }
+        return safety->submit(req, registry, mode, fg_pid, fg_exe);
+    }
+
+    void set_mode(OperatingMode m) {
+        TelemetrySnapshot snap;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx);
+            active_mode = m;
+            snap = telemetry;
+        }
+        // Log Gold Label (5.0x) on user mode switch
+        auto feats = TinyGatekeeper::extract_features(snap, m);
+        MlClass label = (m == OperatingMode::Gaming) ? MlClass::SelfShed
+                      : (m == OperatingMode::Eco) ? MlClass::RuleAction
+                      : MlClass::IdleNoop;
+        TinyGatekeeper::log_telemetry_sample(csv_path, feats, label, 5.0);
+
+        if (m == OperatingMode::Gaming) {
+            submit_action({"local_ai", "stop_ai", "", nlohmann::json::object(), "user", "Gaming mode"});
+            submit_action({"power", "set_plan", "high_perf", {{"plan", "high_perf"}}, "user", "Gaming mode"});
+            submit_action({"bg_apps", "pause_bg_group", "", nlohmann::json::object(), "user", "Gaming mode"});
+            std::lock_guard<std::mutex> lk(state_mtx);
+            bg_group_paused = true;
+        } else if (m == OperatingMode::AiCoding) {
+            submit_action({"power", "set_plan", "high_perf", {{"plan", "high_perf"}}, "user", "AI Coding mode"});
+        } else if (m == OperatingMode::Eco) {
+            submit_action({"local_ai", "stop_ai", "", nlohmann::json::object(), "user", "Eco mode"});
+            submit_action({"power", "set_plan", "power_saver", {{"plan", "power_saver"}}, "user", "Eco mode"});
+            submit_action({"memory", "trim_background_apps", "", nlohmann::json::object(), "user", "Eco mode"});
+        } else if (m == OperatingMode::Auto) {
+            bool was_paused = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                was_paused = bg_group_paused;
+                bg_group_paused = false;
+            }
+            if (was_paused) {
+                submit_action({"bg_apps", "restore_bg_group", "", nlohmann::json::object(), "user", "Auto mode restore"});
+            }
+        }
+    }
+
+    void spawn_bg_job(std::function<void()> fn) {
+        {
+            std::lock_guard<std::mutex> lk(bg_jobs_mtx);
+            ++active_bg_jobs;
+        }
+        std::thread([this, fn = std::move(fn)]() {
+            struct JobDone {
+                DaemonApp* app;
+                ~JobDone() {
+                    std::lock_guard<std::mutex> lk(app->bg_jobs_mtx);
+                    if (app->active_bg_jobs > 0) --app->active_bg_jobs;
+                    if (app->active_bg_jobs == 0) app->bg_jobs_cv.notify_all();
+                }
+            } done{this};
+            fn();
+        }).detach();
+    }
+
+    void trigger_retrain_async() {
+        {
+            std::lock_guard<std::mutex> lk(state_mtx);
+            if (retrain_in_progress) return;
+            retrain_in_progress = true;
+            last_retrain_status = "running";
+        }
+        spawn_bg_job([this]() {
+            std::wstring py = L"python.exe";
+            std::wstring script = (cfg.root / "tools" / "train_gatekeeper.py").wstring();
+            std::wstring cmd = L"\"" + py + L"\" \"" + script + L"\" --retrain";
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi{};
+            std::string status = "failed";
+            if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                               cfg.root.c_str(), &si, &pi)) {
+                WaitForSingleObject(pi.hProcess, 120000);
+                DWORD code = 1;
+                GetExitCodeProcess(pi.hProcess, &code);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                if (code == 0 && ml.load_model(model_path)) {
+                    status = "ok (v" + std::to_string(ml.model_version()) + ")";
+                } else {
+                    status = "failed (exit=" + std::to_string(code) + ")";
+                }
+            }
+            std::lock_guard<std::mutex> lk(state_mtx);
+            retrain_in_progress = false;
+            last_retrain_status = status;
+        });
+    }
+
+    void trigger_spark_classify_async(const std::string& target_exe) {
+        if (ai_bridge->is_busy()) return;
+        TelemetrySnapshot snap;
+        AiProfilesConfig ai_cfg;
+        std::string rules_md, grammar;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx);
+            snap = telemetry;
+            ai_cfg = cfg.ai_profiles;
+            rules_md = cfg.ai_rules_md;
+            grammar = cfg.tool_grammar_gbnf;
+        }
+        spawn_bg_job([this, snap, target_exe, ai_cfg, rules_md, grammar]() {
+            std::string msg;
+            ai_bridge->classify_unknown_app(snap, target_exe, ai_cfg, rules_md, grammar, msg);
+            tray.show_notification("Control Local AI", msg);
+        });
+    }
+
+    nlohmann::json build_ml_stats() {
+        MlStats s;
+        s.model_version = ml.model_version();
+        s.num_trees = ml.num_trees();
+        TinyGatekeeper::read_csv_stats(csv_path, s.telemetry_rows, s.gold_label_rows, s.telemetry_file_mb);
+        {
+            std::lock_guard<std::mutex> lk(state_mtx);
+            s.retrain_in_progress = retrain_in_progress;
+            s.last_retrain_status = last_retrain_status;
+        }
+        return s;
+    }
+
+    nlohmann::json handle_ipc(const std::string& cmd, const nlohmann::json& payload) {
+        auto ok_resp = [](nlohmann::json data) {
+            return nlohmann::json{{"ok", true}, {"error", ""}, {"data", std::move(data)}};
+        };
+        auto err_resp = [](const std::string& err) {
+            return nlohmann::json{{"ok", false}, {"error", err}, {"data", nlohmann::json::object()}};
+        };
+
+        if (cmd == "get_snapshot") {
+            TelemetrySnapshot snap;
+            std::vector<ProcessInfo> procs;
+            MlDecision dec;
+            OperatingMode mode;
+            RulesConfig rules;
+            bool task_ok = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                snap = telemetry;
+                procs = top_processes;
+                dec = ml_decision;
+                mode = active_mode;
+                rules = cfg.rules;
+                task_ok = elevated_task_installed;
+            }
+            if (procs.size() > 80) procs.resize(80);
+            auto profiles = profiler->list_all();
+            if (profiles.size() > 150) profiles.resize(150);
+            auto audits = safety->recent_audit(60);
+
+            nlohmann::json data = {
+                {"telemetry", snap},
+                {"top_processes", procs},
+                {"pending_approvals", safety->list_pending()},
+                {"active_mode", mode},
+                {"ml_decision", dec},
+                {"ml_stats", build_ml_stats()},
+                {"app_profiles", profiles},
+                {"audit_recent", audits},
+                {"rules", rules},
+                {"hud_visible", tray.is_hud_visible()},
+                {"elevated_task_installed", task_ok}
+            };
+            // Keep framed IPC payload safely below kMaxFrameBytes (524288)
+            constexpr size_t kSafeSnapshotBytes = 480000;
+            if (data.dump().size() > kSafeSnapshotBytes) {
+                while (audits.size() > 20 && data.dump().size() > kSafeSnapshotBytes) {
+                    audits.resize(audits.size() / 2);
+                    data["audit_recent"] = audits;
+                }
+                while (profiles.size() > 25 && data.dump().size() > kSafeSnapshotBytes) {
+                    profiles.resize(profiles.size() / 2);
+                    data["app_profiles"] = profiles;
+                }
+                while (procs.size() > 30 && data.dump().size() > kSafeSnapshotBytes) {
+                    procs.resize(procs.size() / 2);
+                    data["top_processes"] = procs;
+                }
+            }
+            return ok_resp(std::move(data));
+        }
+
+        if (cmd == "execute_action") {
+            ActionRequest req = payload.get<ActionRequest>();
+            if (req.origin.empty()) req.origin = "user";
+            ActionResult res = submit_action(req);
+            if (res.ok && req.controller == "bg_apps") {
+                if (req.action == "pause_bg_group") {
+                    std::lock_guard<std::mutex> lk(state_mtx);
+                    bg_group_paused = true;
+                } else if (req.action == "restore_bg_group") {
+                    std::lock_guard<std::mutex> lk(state_mtx);
+                    bg_group_paused = false;
+                }
+            }
+            return ok_resp(res);
+        }
+
+        if (cmd == "set_mode") {
+            OperatingMode m = operating_mode_from_string(json_param(payload, "mode", "auto"));
+            set_mode(m);
+            return ok_resp({{"active_mode", m}});
+        }
+
+        if (cmd == "approve_proposal") {
+            std::string pid = json_param(payload, "proposal_id", "");
+            TelemetrySnapshot snap;
+            OperatingMode mode;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                snap = telemetry;
+                mode = active_mode;
+            }
+            auto res = safety->approve_proposal(pid, registry, mode, snap.fg_pid, snap.fg_exe_path);
+            if (res.ok) {
+                auto feats = TinyGatekeeper::extract_features(snap, mode);
+                TinyGatekeeper::log_telemetry_sample(csv_path, feats, MlClass::WakeAiClassify, 5.0);
+            }
+            return ok_resp(res);
+        }
+
+        if (cmd == "reject_proposal") {
+            std::string pid = json_param(payload, "proposal_id", "");
+            bool ok = safety->reject_proposal(pid);
+            TelemetrySnapshot snap;
+            OperatingMode mode;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                snap = telemetry;
+                mode = active_mode;
+            }
+            auto feats = TinyGatekeeper::extract_features(snap, mode);
+            TinyGatekeeper::log_telemetry_sample(csv_path, feats, MlClass::IdleNoop, 5.0);
+            return ok_resp({{"ok", ok}});
+        }
+
+        if (cmd == "rollback_action") {
+            std::string aid = json_param(payload, "audit_id", "");
+            std::string tok = json_param(payload, "rollback_token", "");
+            return ok_resp(safety->rollback_action(aid, tok, registry));
+        }
+
+        if (cmd == "pin_app") {
+            std::string exe = json_param(payload, "exe_path", "");
+            if (exe.empty()) return err_resp("Missing exe_path");
+            int pref = json_param(payload, "pinned_gpu_pref", 0);
+            std::string policy = json_param(payload, "bg_policy", "keep_alive");
+            std::string cat = json_param(payload, "category", "");
+            auto prof = profiler->pin_app(exe, pref, policy, cat);
+            if (pref == 1 || pref == 2) {
+                submit_action({"gpu", "set_gpu_pref", exe, {{"gpu_pref", pref}}, "user", "Pin app"});
+            }
+            return ok_resp({{"profile", prof}});
+        }
+
+        if (cmd == "unpin_app") {
+            std::string exe = json_param(payload, "exe_path", "");
+            if (exe.empty()) return err_resp("Missing exe_path");
+            bool ok = profiler->unpin_app(exe);
+            return ok_resp({{"ok", ok}});
+        }
+
+        if (cmd == "toggle_hud") {
+            if (payload.contains("visible") && payload["visible"].is_boolean()) {
+                tray.set_hud_visible(payload["visible"].get<bool>());
+            } else {
+                tray.toggle_hud();
+            }
+            bool vis = tray.is_hud_visible();
+            if (!vis) {
+                EmptyWorkingSet(GetCurrentProcess());
+            }
+            return ok_resp({{"hud_visible", vis}});
+        }
+
+        if (cmd == "retrain_ml") {
+            bool busy = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                busy = retrain_in_progress;
+            }
+            if (busy) return ok_resp({{"started", false}, {"message", "Retrain already in progress"}});
+            trigger_retrain_async();
+            return ok_resp({{"started", true}, {"message", "Retrain started in background"}});
+        }
+
+        if (cmd == "update_rules") {
+            RulesConfig rules = payload.get<RulesConfig>();
+            save_rules_config(cfg.root, rules);
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                cfg.rules = rules;
+            }
+            safety->update_timeout_sec(rules.proposal_timeout_sec);
+            return ok_resp({{"rules", rules}});
+        }
+
+        if (cmd == "query_extras") {
+            nlohmann::json data = nlohmann::json::object();
+            std::vector<std::string> inc = {"gpu_prefs", "startup_apps", "services", "ai_profiles"};
+            if (payload.contains("include") && payload["include"].is_array()) {
+                inc = payload["include"].get<std::vector<std::string>>();
+            }
+            ControllerContext tmp_ctx;
+            tmp_ctx.allowlist = cfg.allowlist;
+            tmp_ctx.is_user_pinned = [this](const std::string& exe) { return profiler->is_user_pinned(exe); };
+            AiProfilesConfig ai_cfg_copy;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                ai_cfg_copy = cfg.ai_profiles;
+            }
+            for (const auto& k : inc) {
+                if (k == "gpu_prefs") data["gpu_prefs"] = list_gpu_preferences(tmp_ctx);
+                else if (k == "startup_apps") data["startup_apps"] = list_hkcu_startup_apps();
+                else if (k == "services") data["services"] = query_allowlisted_services(cfg.allowlist);
+                else if (k == "ai_profiles") data["ai_profiles"] = ai_cfg_copy;
+            }
+            return ok_resp(std::move(data));
+        }
+
+        if (cmd == "save_ai_profiles") {
+            AiProfilesConfig updated = payload.get<AiProfilesConfig>();
+            if (!save_ai_profiles_config(cfg.root, updated)) {
+                return err_resp("Failed to save config/ai_profiles.local.json");
+            }
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                cfg.ai_profiles = updated;
+            }
+            return ok_resp({{"ai_profiles", updated}});
+        }
+
+        if (cmd == "trigger_ai_classify") {
+            std::string exe = json_param(payload, "exe_path", "");
+            if (exe.empty()) return err_resp("Missing exe_path");
+            if (ai_bridge->is_busy()) {
+                return ok_resp({{"started", false}, {"message", "On-demand AI classifier is busy"}});
+            }
+            trigger_spark_classify_async(exe);
+            return ok_resp({{"started", true}, {"message", "On-demand AI classify started"}});
+        }
+
+        if (cmd == "storage_scan_start") {
+            StorageScanRequest sreq;
+            if (payload.is_object()) {
+                try { sreq = payload.get<StorageScanRequest>(); } catch (...) {}
+            }
+            bool started = storage_scanner.start_scan(sreq);
+            return ok_resp({{"started", started}, {"message", started ? "Storage scan started" : "A storage scan or search is already running"}});
+        }
+
+        if (cmd == "storage_search") {
+            StorageSearchRequest sreq;
+            if (payload.is_object()) {
+                try { sreq = payload.get<StorageSearchRequest>(); } catch (...) {}
+            }
+            bool started = storage_scanner.start_search(sreq);
+            return ok_resp({{"started", started}, {"message", started ? "Storage search started" : "A storage scan or search is already running"}});
+        }
+
+        if (cmd == "storage_scan_status") {
+            StorageScanStatus st = storage_scanner.get_status();
+            nlohmann::json data = st;
+            // Ensure framed response fits comfortably under kMaxFrameBytes (524288)
+            constexpr size_t kSafeStorageBytes = 470000;
+            if (data.dump().size() > kSafeStorageBytes) {
+                while (st.candidates.size() > 50 && data.dump().size() > kSafeStorageBytes) {
+                    st.candidates.resize(st.candidates.size() / 2);
+                    data["candidates"] = st.candidates;
+                }
+                while (st.duplicates.size() > 20 && data.dump().size() > kSafeStorageBytes) {
+                    st.duplicates.resize(st.duplicates.size() / 2);
+                    data["duplicates"] = st.duplicates;
+                }
+            }
+            return ok_resp(std::move(data));
+        }
+
+        if (cmd == "storage_scan_cancel") {
+            storage_scanner.cancel();
+            return ok_resp({{"cancelled", true}});
+        }
+
+        if (cmd == "storage_ai_analyze") {
+            if (ai_bridge->is_busy()) {
+                return ok_resp({{"started", false}, {"message", "On-demand AI classifier is busy"}});
+            }
+            StorageScanStatus st = storage_scanner.get_status();
+            if (st.candidates.empty()) {
+                return ok_resp({{"started", false}, {"message", "No scan candidates to analyze"}});
+            }
+            AiProfilesConfig ai_cfg;
+            std::string s_rules, s_grammar;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                ai_cfg = cfg.ai_profiles;
+                s_rules = cfg.storage_ai_rules_md;
+                s_grammar = cfg.storage_grammar_gbnf;
+            }
+            auto cands = st.candidates;
+            storage_scanner.set_ai_busy(true);
+            spawn_bg_job([this, cands = std::move(cands), ai_cfg, s_rules, s_grammar]() {
+                std::vector<StorageAiAdvice> advice;
+                std::string msg;
+                bool ok = ai_bridge->analyze_storage_candidates(cands, ai_cfg, s_rules, s_grammar, advice, msg);
+                if (ok && !advice.empty()) {
+                    storage_scanner.apply_ai_advice(advice);
+                }
+                storage_scanner.set_status_message(msg);
+                storage_scanner.set_ai_busy(false);
+                tray.show_notification("Control Local Storage AI", msg);
+            });
+            return ok_resp({{"started", true}, {"message", "On-demand AI storage advisor started"}});
+        }
+
+        return err_resp("Unknown IPC command: " + cmd);
+    }
+
+    void telemetry_loop() {
+        NvmlTelemetry nvml;
+        nvml.init();
+        WinTelemetry wt;
+        wt.init();
+
+        std::unordered_map<uint32_t, double> pid_vram;
+        std::vector<ProcessInfo> cached_procs;
+        int64_t prev_tick_ms = win::now_epoch_ms();
+
+        while (!stop_flag.load()) {
+            int64_t now = win::now_epoch_ms();
+            double elapsed_mins = static_cast<double>(std::max<int64_t>(0, now - prev_tick_ms)) / 60000.0;
+            prev_tick_ms = now;
+
+            RulesConfig rules;
+            OperatingMode mode;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                rules = cfg.rules;
+                mode = active_mode;
+            }
+
+            TelemetrySnapshot snap;
+            nvml.poll(snap, pid_vram);
+            wt.poll_system(snap, rules.ram_warn_gb);
+
+            std::string active_ai_model;
+            snap.ai_running = is_local_ai_running(&active_ai_model);
+            snap.ai_active_model = active_ai_model;
+            snap.ai_idle_mins = get_local_ai_idle_mins();
+
+            if (!snap.fg_exe_path.empty()) {
+                snap.fg_app_class = fg_app_class_from_string(profiler->get_category(snap.fg_exe_path));
+            }
+
+            int proc_interval = self_shed_active ? rules.poll_interval_shed_ms : 2000;
+            if (last_proc_poll_ms == 0 || (now - last_proc_poll_ms) >= proc_interval) {
+                last_proc_poll_ms = now;
+                cached_procs = wt.poll_processes(snap, pid_vram, 100);
+                for (auto& p : cached_procs) {
+                    p.is_system_protected = safety->is_protected_process(p.pid, p.exe_path, snap.fg_pid, snap.fg_exe_path, false);
+                    p.user_pinned = !p.exe_path.empty() && profiler->is_user_pinned(p.exe_path);
+                    p.category = p.exe_path.empty() ? "unknown" : profiler->get_category(p.exe_path);
+                    p.bg_policy = p.exe_path.empty() ? "keep_alive" : profiler->get_bg_policy(p.exe_path);
+                    p.gpu_pref = p.exe_path.empty() ? 0 : win::get_user_gpu_pref_raw(p.exe_path);
+                }
+                profiler->observe_processes(cached_procs, snap, elapsed_mins);
+            }
+
+            // Aggregate unknown heavy apps and background heavy RAM
+            int unk_heavy = 0;
+            std::string candidate_unk_exe;
+            double bg_heavy_mb = 0.0;
+            for (const auto& p : cached_procs) {
+                std::string bname = win::basename_lower(p.name.empty() ? p.exe_path : p.name);
+                bool is_self_or_local_ai = (bname == "llama-server.exe" || bname == "litellm.exe" ||
+                                            bname == "cl_ui.exe" || bname == "cl_daemon.exe");
+                if (!p.is_system_protected && !p.user_pinned && !is_self_or_local_ai && p.category == "unknown" &&
+                    (p.ram_mb > 350.0 || p.vram_mb > 250.0)) {
+                    ++unk_heavy;
+                    if (candidate_unk_exe.empty() && !p.exe_path.empty()) candidate_unk_exe = p.exe_path;
+                }
+                if (!p.is_system_protected && !p.is_foreground && p.category != "game" && p.ram_mb > 150.0) {
+                    bg_heavy_mb += p.ram_mb;
+                }
+            }
+            snap.unknown_heavy_count = unk_heavy;
+            snap.bg_heavy_ram_gb = bg_heavy_mb / 1024.0;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                snap.bg_group_paused = bg_group_paused;
+            }
+
+            // Run Tiny-ML Gatekeeper
+            auto feats = TinyGatekeeper::extract_features(snap, mode);
+            MlDecision dec = ml.predict(feats);
+            dec.spark_busy = ai_bridge->is_busy();
+
+            // Hysteresis evaluation for SELF_SHED
+            bool immediate_shed = (snap.is_fullscreen && snap.fg_app_class == 1) ||
+                                  (snap.ram_free_gb < rules.self_shed_ram_free_gb);
+            if (snap.rtx_gpu_util_pct > rules.self_shed_gpu_util_pct) {
+                if (gpu_high_since_ms == 0) gpu_high_since_ms = now;
+            } else {
+                gpu_high_since_ms = 0;
+            }
+            bool gpu_sustained = gpu_high_since_ms > 0 &&
+                                 (now - gpu_high_since_ms) >= rules.self_shed_gpu_sustain_sec * 1000LL;
+
+            if (snap.nvml_available && snap.ai_running && snap.rtx_temp_c >= rules.thermal_warn_c) {
+                if (thermal_high_since_ms == 0) thermal_high_since_ms = now;
+            } else {
+                thermal_high_since_ms = 0;
+            }
+            bool thermal_sustained = thermal_high_since_ms > 0 &&
+                                     (now - thermal_high_since_ms) >= rules.thermal_sustain_sec * 1000LL;
+
+            // Thermal alert fires independently of SELF_SHED (rate-limited every 30s)
+            if (mode != OperatingMode::ManualPause && thermal_sustained && (now - last_thermal_alert_ms) >= 30000) {
+                last_thermal_alert_ms = now;
+                submit_action({"thermal", "thermal_protect", "", nlohmann::json::object(), "rule", "RTX thermal threshold sustained"});
+            }
+
+            bool thermal_only_no_stop = (snap.nvml_available && snap.ai_running &&
+                                         snap.rtx_temp_c >= rules.thermal_warn_c &&
+                                         !rules.thermal_auto_stop_ai && !immediate_shed && !gpu_sustained);
+            bool ml_shed = (dec.predicted_class == MlClass::SelfShed) && !thermal_only_no_stop;
+            bool trigger_shed = (immediate_shed || gpu_sustained || (thermal_sustained && rules.thermal_auto_stop_ai) || ml_shed)
+                                && (mode != OperatingMode::ManualPause);
+            if (trigger_shed) {
+                shed_clear_since_ms = 0;
+                // Always preempt Local AI if running during SELF_SHED (not only on rising edge)
+                if (snap.ai_running) {
+                    submit_action({"local_ai", "stop_ai", "", nlohmann::json::object(), "tiny_ml", "SELF_SHED instant preempt"});
+                }
+                if (!self_shed_active) {
+                    self_shed_active = true;
+                    // Cancel any active storage scan/search immediately on SELF_SHED
+                    storage_scanner.cancel();
+                    // Close cl_ui.exe gracefully ONLY if an IPC client connected previously and has been idle > 30s
+                    int64_t last_ipc = ipc_server.last_client_activity_ms();
+                    if (last_ipc > 0 && (now - last_ipc) > 30000) {
+                        close_ui_gracefully();
+                    }
+                    // Self-trim working set
+                    EmptyWorkingSet(GetCurrentProcess());
+                }
+            } else if (self_shed_active) {
+                if (shed_clear_since_ms == 0) shed_clear_since_ms = now;
+                int64_t cooldown_left = rules.self_shed_hysteresis_sec - (now - shed_clear_since_ms) / 1000;
+                dec.self_shed_cooldown_sec = std::max<int64_t>(0, cooldown_left);
+                if (cooldown_left <= 0) {
+                    self_shed_active = false;
+                    shed_clear_since_ms = 0;
+                }
+            }
+            dec.self_shed_active = self_shed_active;
+
+            // Rule actions (only when not ManualPause and not self-shedding)
+            if (mode != OperatingMode::ManualPause && !self_shed_active) {
+                if (snap.ai_running && rules.ai_stop_on_battery && snap.on_battery) {
+                    submit_action({"local_ai", "stop_ai", "", nlohmann::json::object(), "rule", "Switched to battery"});
+                } else if (snap.ai_running && snap.ai_idle_mins >= rules.ai_auto_idle_mins) {
+                    submit_action({"local_ai", "stop_ai", "", nlohmann::json::object(), "rule", "AI idle timeout reached"});
+                }
+                bool ram_rule_trigger = (rules.auto_trim_bg_on_ram_critical && snap.ram_used_gb >= rules.ram_critical_gb) ||
+                                        (dec.predicted_class == MlClass::RuleAction && snap.ram_used_gb >= rules.ram_warn_gb);
+                if (ram_rule_trigger && (now - last_auto_trim_ms) > 30000) {
+                    last_auto_trim_ms = now;
+                    submit_action({"memory", "trim_background_apps", "", {{"min_mb", rules.bg_trim_min_mb}}, "rule", "RAM/Tiny-ML rule trim"});
+                    for (const auto& p : cached_procs) {
+                        if (p.bg_policy == "eco_trim" && !p.is_system_protected && !p.is_foreground && !p.is_eco_qos && p.ram_mb >= rules.bg_trim_min_mb) {
+                            submit_action({"bg_apps", "set_eco_qos", p.exe_path, {{"pid", p.pid}, {"enabled", true}}, "tiny_ml", "EcoQoS for eco_trim app"});
+                        }
+                    }
+                }
+                // Automatic Spark wake when Tiny-ML says WAKE_AI_CLASSIFY and headroom gates strictly hold
+                if (dec.predicted_class == MlClass::WakeAiClassify &&
+                    !candidate_unk_exe.empty() &&
+                    snap.ram_free_gb > rules.wake_ai_min_ram_free_gb &&
+                    snap.rtx_vram_free_mb > rules.wake_ai_min_vram_free_mb &&
+                    !snap.is_fullscreen && !snap.on_battery &&
+                    !ai_bridge->is_busy() &&
+                    (now - last_spark_ms) > 120000) {
+                    last_spark_ms = now;
+                    trigger_spark_classify_async(candidate_unk_exe);
+                }
+            }
+
+            // Log state transition samples passively
+            if (dec.predicted_class != last_logged_class) {
+                last_logged_class = dec.predicted_class;
+                TinyGatekeeper::log_telemetry_sample(csv_path, feats, dec.predicted_class, 1.0);
+            }
+
+            safety->prune_expired_proposals();
+            storage_scanner.maybe_purge_idle_cache(30);
+
+            if (last_profile_save_ms == 0 || (now - last_profile_save_ms) > 60000) {
+                last_profile_save_ms = now;
+                profiler->save();
+            }
+            if (last_task_check_ms == 0 || (now - last_task_check_ms) > 30000) {
+                last_task_check_ms = now;
+                bool installed = win::is_elevated_task_installed();
+                std::lock_guard<std::mutex> lk(state_mtx);
+                elevated_task_installed = installed;
+            }
+
+            size_t pending_n = safety->list_pending().size();
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                telemetry = snap;
+                top_processes = cached_procs;
+                ml_decision = dec;
+            }
+
+            HudState hs;
+            hs.telemetry = snap;
+            hs.mode = mode;
+            hs.self_shed = self_shed_active;
+            hs.pending_count = pending_n;
+            hs.bg_paused = snap.bg_group_paused;
+            hs.hud_visible = tray.is_hud_visible();
+            hs.auto_hide_fullscreen = rules.hud_auto_hide_fullscreen;
+            tray.update_state(hs);
+
+            if (last_self_trim_ms == 0 || (now - last_self_trim_ms) >= 20000) {
+                last_self_trim_ms = now;
+                EmptyWorkingSet(GetCurrentProcess());
+            }
+
+            int sleep_ms = self_shed_active ? rules.poll_interval_shed_ms : rules.poll_interval_normal_ms;
+            for (int slept = 0; slept < sleep_ms && !stop_flag.load(); slept += 100) {
+                Sleep(100);
+            }
+        }
+    }
+};
+
+} // namespace
+
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\ControlLocalDaemonSingleton");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (mutex) CloseHandle(mutex);
+        return 0;
+    }
+
+    DaemonApp app;
+    int exit_code = 0;
+    if (app.init()) {
+        exit_code = app.tray.run_message_loop();
+        app.shutdown();
+    } else {
+        exit_code = 1;
+    }
+
+    ReleaseMutex(mutex);
+    CloseHandle(mutex);
+    return exit_code;
+}

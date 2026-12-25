@@ -1,0 +1,20 @@
+{
+  "services": [],
+  "anti_cheat_exact": [
+    "vgc.exe",
+    "vgtray.exe",
+    "EasyAntiCheat.exe",
+    "EasyAntiCheat_EOS.exe",
+    "BEService.exe",
+    "SGuard64.exe",
+    "SGuardSvc64.exe"
+  ],
+  "anti_cheat_prefixes": [
+    "ACE-Guard"
+  ],
+  "default_pause_candidates": [
+    "Lively.exe",
+    "OneDrive.exe",
+    "DesktopEditors.exe"
+  ]
+}

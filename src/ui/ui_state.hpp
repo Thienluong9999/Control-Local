@@ -1,0 +1,533 @@
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <ctime>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <imgui.h>
+#include <nlohmann/json.hpp>
+
+#include "common/ipc.hpp"
+#include "common/types.hpp"
+
+namespace cl::ui {
+
+inline constexpr size_t kHistoryCap = 120;
+
+struct HistoryRing {
+    std::array<float, kHistoryCap> data{};
+    size_t head = 0;
+    size_t count = 0;
+
+    void push(float v) {
+        data[head] = v;
+        head = (head + 1) % kHistoryCap;
+        if (count < kHistoryCap) ++count;
+    }
+
+    void copy_ordered(std::array<float, kHistoryCap>& out) const {
+        if (count < kHistoryCap) {
+            for (size_t i = 0; i < count; ++i) out[i] = data[i];
+            for (size_t i = count; i < kHistoryCap; ++i) out[i] = 0.0f;
+            return;
+        }
+        for (size_t i = 0; i < kHistoryCap; ++i) {
+            out[i] = data[(head + i) % kHistoryCap];
+        }
+    }
+};
+
+struct IpcCommand {
+    std::string cmd;
+    nlohmann::json payload = nlohmann::json::object();
+    std::string label;
+};
+
+struct ToastMessage {
+    std::string text;
+    bool ok = true;
+    int64_t expire_ms = 0;
+};
+
+struct GameScanState {
+    bool open = false;
+    std::vector<std::string> results;
+    std::vector<uint8_t> selected;
+    std::string last_dir;
+};
+
+struct UiSnapshotData {
+    bool connected = false;
+    int64_t last_update_ms = 0;
+    std::string last_error;
+
+    TelemetrySnapshot telemetry;
+    std::vector<ProcessInfo> top_processes;
+    std::vector<PendingProposal> pending_approvals;
+    OperatingMode active_mode = OperatingMode::Auto;
+    MlDecision ml_decision;
+    MlStats ml_stats;
+    std::vector<AppProfile> app_profiles;
+    std::vector<AuditEntry> audit_recent;
+    RulesConfig rules;
+    bool hud_visible = false;
+    bool elevated_task_installed = false;
+
+    std::vector<GpuPrefEntry> gpu_prefs;
+    std::vector<StartupAppEntry> startup_apps;
+    std::vector<ServiceStatus> services;
+    AiProfilesConfig ai_profiles;
+    StorageScanStatus storage_status;
+
+    HistoryRing cpu_hist;
+    HistoryRing ram_hist;
+    HistoryRing rtx_temp_hist;
+    HistoryRing rtx_power_hist;
+    HistoryRing rtx_vram_hist;
+    HistoryRing igpu_hist;
+};
+
+namespace colors {
+    inline const ImVec4 BgDark       = ImVec4(0.08f, 0.10f, 0.14f, 1.00f);
+    inline const ImVec4 BgPanel      = ImVec4(0.11f, 0.14f, 0.19f, 1.00f);
+    inline const ImVec4 BgCard       = ImVec4(0.14f, 0.17f, 0.23f, 1.00f);
+    inline const ImVec4 Border       = ImVec4(0.22f, 0.27f, 0.36f, 1.00f);
+    inline const ImVec4 TextPrimary  = ImVec4(0.92f, 0.94f, 0.98f, 1.00f);
+    inline const ImVec4 TextMuted    = ImVec4(0.58f, 0.64f, 0.74f, 1.00f);
+
+    inline const ImVec4 Green        = ImVec4(0.20f, 0.78f, 0.45f, 1.00f);
+    inline const ImVec4 Yellow       = ImVec4(0.96f, 0.74f, 0.18f, 1.00f);
+    inline const ImVec4 Red          = ImVec4(0.92f, 0.30f, 0.30f, 1.00f);
+    inline const ImVec4 Purple       = ImVec4(0.66f, 0.46f, 0.98f, 1.00f);
+    inline const ImVec4 Orange       = ImVec4(0.96f, 0.54f, 0.18f, 1.00f);
+    inline const ImVec4 Cyan         = ImVec4(0.26f, 0.74f, 0.94f, 1.00f);
+    inline const ImVec4 Gray         = ImVec4(0.45f, 0.50f, 0.58f, 1.00f);
+}
+
+inline int64_t ui_now_ms() {
+    auto now = std::chrono::system_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+}
+
+inline ImVec4 ram_color(double used_gb) {
+    if (used_gb < 15.0) return colors::Green;
+    if (used_gb <= 20.0) return colors::Yellow;
+    return colors::Red;
+}
+
+inline const char* gpu_pref_label(int pref) {
+    if (pref == 1) return "iGPU";
+    if (pref == 2) return "dGPU";
+    return "Mac dinh";
+}
+
+inline const char* mode_label_vi(OperatingMode m) {
+    switch (m) {
+        case OperatingMode::Auto: return "Auto";
+        case OperatingMode::Gaming: return "Gaming";
+        case OperatingMode::AiCoding: return "AI Coding";
+        case OperatingMode::Eco: return "Eco";
+        case OperatingMode::ManualPause: return "Manual Pause";
+    }
+    return "Auto";
+}
+
+inline const char* bg_policy_label_vi(const std::string& p) {
+    if (p == "eco_trim") return "EcoQoS + Trim";
+    if (p == "pause_on_heavy") return "Tam dong khi Gaming/AI";
+    return "Giu luon (Pin)";
+}
+
+inline std::string format_time_hhmmss(int64_t epoch_ms) {
+    if (epoch_ms <= 0) return "--:--:--";
+    std::time_t t = static_cast<std::time_t>(epoch_ms / 1000);
+    std::tm tm_local{};
+    localtime_s(&tm_local, &t);
+    char buf[32]{};
+    std::strftime(buf, sizeof(buf), "%H:%M:%S", &tm_local);
+    return buf;
+}
+
+inline std::string short_basename(const std::string& path) {
+    size_t pos = path.find_last_of("\\/");
+    return (pos == std::string::npos) ? path : path.substr(pos + 1);
+}
+
+inline void draw_badge(const char* text, const ImVec4& color) {
+    ImGui::PushStyleColor(ImGuiCol_Text, color);
+    ImGui::TextUnformatted(text);
+    ImGui::PopStyleColor();
+}
+
+class UiState {
+public:
+    UiState() = default;
+    ~UiState() { stop(); }
+
+    UiState(const UiState&) = delete;
+    UiState& operator=(const UiState&) = delete;
+
+    void start() {
+        if (running_.exchange(true)) return;
+        worker_ = std::thread([this]() { worker_loop(); });
+    }
+
+    void stop() {
+        if (!running_.exchange(false)) return;
+        cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
+    }
+
+    void enqueue(const std::string& cmd, const nlohmann::json& payload = nlohmann::json::object(),
+                 const std::string& label = "") {
+        {
+            std::lock_guard<std::mutex> lk(cmd_mtx_);
+            cmd_queue_.push_back(IpcCommand{cmd, payload, label});
+        }
+        cv_.notify_one();
+    }
+
+    void request_extras_refresh() {
+        refresh_extras_now_.store(true);
+        cv_.notify_one();
+    }
+
+    void set_storage_tab_active(bool active) {
+        bool prev = storage_tab_active_.exchange(active);
+        if (active && !prev) {
+            refresh_storage_now_.store(true);
+            cv_.notify_one();
+        }
+    }
+
+    void request_storage_refresh() {
+        refresh_storage_now_.store(true);
+        cv_.notify_one();
+    }
+
+    void enqueue_action(const std::string& controller, const std::string& action,
+                        const std::string& target, const nlohmann::json& params = nlohmann::json::object(),
+                        const std::string& reason = "UI user action") {
+        ActionRequest req;
+        req.controller = controller;
+        req.action = action;
+        req.target = target;
+        req.params = params.is_null() ? nlohmann::json::object() : params;
+        req.origin = "user";
+        req.reason = reason;
+        enqueue("execute_action", req, controller + "/" + action);
+    }
+
+    void push_toast(const std::string& text, bool ok = true, int duration_ms = 4000) {
+        std::lock_guard<std::mutex> lk(data_mtx_);
+        toast_.text = text;
+        toast_.ok = ok;
+        toast_.expire_ms = ui_now_ms() + duration_ms;
+    }
+
+    ToastMessage get_toast() {
+        std::lock_guard<std::mutex> lk(data_mtx_);
+        return toast_;
+    }
+
+    UiSnapshotData copy_snapshot() {
+        std::lock_guard<std::mutex> lk(data_mtx_);
+        return data_;
+    }
+
+    GameScanState copy_game_scan() {
+        std::lock_guard<std::mutex> lk(data_mtx_);
+        return game_scan_;
+    }
+
+    void set_game_scan_selected(size_t idx, bool val) {
+        std::lock_guard<std::mutex> lk(data_mtx_);
+        if (idx < game_scan_.selected.size()) game_scan_.selected[idx] = val ? 1u : 0u;
+    }
+
+    void close_game_scan() {
+        std::lock_guard<std::mutex> lk(data_mtx_);
+        game_scan_.open = false;
+    }
+
+private:
+    void parse_snapshot(const nlohmann::json& d) {
+        try {
+            std::lock_guard<std::mutex> lk(data_mtx_);
+            data_.connected = true;
+            data_.last_update_ms = ui_now_ms();
+            data_.last_error.clear();
+
+            if (auto it = d.find("telemetry"); it != d.end() && it->is_object()) {
+                it->get_to(data_.telemetry);
+                data_.cpu_hist.push(static_cast<float>(data_.telemetry.cpu_pct));
+                data_.ram_hist.push(static_cast<float>(data_.telemetry.ram_used_gb));
+                data_.rtx_temp_hist.push(static_cast<float>(data_.telemetry.rtx_temp_c));
+                data_.rtx_power_hist.push(static_cast<float>(data_.telemetry.rtx_power_w));
+                data_.rtx_vram_hist.push(static_cast<float>(data_.telemetry.rtx_vram_used_mb));
+                data_.igpu_hist.push(static_cast<float>(data_.telemetry.igpu_util_pct));
+            }
+            if (auto it = d.find("top_processes"); it != d.end() && it->is_array()) {
+                data_.top_processes = it->get<std::vector<ProcessInfo>>();
+            }
+            if (auto it = d.find("pending_approvals"); it != d.end() && it->is_array()) {
+                data_.pending_approvals = it->get<std::vector<PendingProposal>>();
+            }
+            if (auto it = d.find("active_mode"); it != d.end()) {
+                it->get_to(data_.active_mode);
+            }
+            if (auto it = d.find("ml_decision"); it != d.end() && it->is_object()) {
+                it->get_to(data_.ml_decision);
+            }
+            if (auto it = d.find("ml_stats"); it != d.end() && it->is_object()) {
+                it->get_to(data_.ml_stats);
+            }
+            if (auto it = d.find("app_profiles"); it != d.end() && it->is_array()) {
+                data_.app_profiles = it->get<std::vector<AppProfile>>();
+            }
+            if (auto it = d.find("audit_recent"); it != d.end() && it->is_array()) {
+                data_.audit_recent = it->get<std::vector<AuditEntry>>();
+            }
+            if (auto it = d.find("rules"); it != d.end() && it->is_object()) {
+                it->get_to(data_.rules);
+            }
+            if (auto it = d.find("hud_visible"); it != d.end() && it->is_boolean()) {
+                data_.hud_visible = it->get<bool>();
+            }
+            if (auto it = d.find("elevated_task_installed"); it != d.end() && it->is_boolean()) {
+                data_.elevated_task_installed = it->get<bool>();
+            }
+        } catch (const std::exception& e) {
+            push_toast(std::string("Loi parse snapshot: ") + e.what(), false);
+        }
+    }
+
+    void parse_extras(const nlohmann::json& d) {
+        try {
+            std::lock_guard<std::mutex> lk(data_mtx_);
+            if (auto it = d.find("gpu_prefs"); it != d.end() && it->is_array()) {
+                data_.gpu_prefs = it->get<std::vector<GpuPrefEntry>>();
+            }
+            if (auto it = d.find("startup_apps"); it != d.end() && it->is_array()) {
+                data_.startup_apps = it->get<std::vector<StartupAppEntry>>();
+            }
+            if (auto it = d.find("services"); it != d.end() && it->is_array()) {
+                data_.services = it->get<std::vector<ServiceStatus>>();
+            }
+            if (auto it = d.find("ai_profiles"); it != d.end() && it->is_object()) {
+                it->get_to(data_.ai_profiles);
+            }
+        } catch (const std::exception& e) {
+            push_toast(std::string("Loi parse extras: ") + e.what(), false);
+        }
+    }
+
+    void handle_command_response(const IpcCommand& c, const nlohmann::json& resp) {
+        try {
+            bool ipc_ok = resp.value("ok", false);
+            if (!ipc_ok) {
+                std::string err = resp.value("error", "Loi IPC");
+                push_toast(c.label + ": " + err, false);
+                return;
+            }
+            const auto data = resp.value("data", nlohmann::json::object());
+
+            if (c.cmd == "execute_action") {
+                ActionResult res = data.get<ActionResult>();
+                if (c.label == "gpu/scan_game_dir" && res.ok) {
+                    try {
+                        auto arr = nlohmann::json::parse(res.message);
+                        if (arr.is_array()) {
+                            std::lock_guard<std::mutex> lk(data_mtx_);
+                            game_scan_.results = arr.get<std::vector<std::string>>();
+                            game_scan_.selected.assign(game_scan_.results.size(), 1u);
+                            game_scan_.last_dir = c.payload.value("target", "");
+                            game_scan_.open = true;
+                            toast_.text = "Tim thay " + std::to_string(game_scan_.results.size()) + " file .exe";
+                            toast_.ok = true;
+                            toast_.expire_ms = ui_now_ms() + 4000;
+                            return;
+                        }
+                    } catch (...) {}
+                }
+                std::string msg = res.message.empty() ? (res.ok ? "Thanh cong" : "That bai") : res.message;
+                push_toast(msg, res.ok);
+                refresh_extras_now_.store(true);
+                return;
+            }
+
+            if (c.cmd == "set_mode") {
+                push_toast("Da chuyen che do: " + c.payload.value("mode", "auto"), true);
+                return;
+            }
+            if (c.cmd == "approve_proposal") {
+                ActionResult res = data.get<ActionResult>();
+                push_toast(res.message.empty() ? "Da duyet de xuat" : res.message, res.ok);
+                refresh_extras_now_.store(true);
+                return;
+            }
+            if (c.cmd == "reject_proposal") {
+                push_toast("Da tu choi de xuat", data.value("ok", false));
+                return;
+            }
+            if (c.cmd == "rollback_action") {
+                ActionResult res = data.get<ActionResult>();
+                push_toast(res.message.empty() ? "Da rollback" : res.message, res.ok);
+                refresh_extras_now_.store(true);
+                return;
+            }
+            if (c.cmd == "pin_app") {
+                push_toast("Da ghim (User Pin) ung dung", true);
+                refresh_extras_now_.store(true);
+                return;
+            }
+            if (c.cmd == "unpin_app") {
+                push_toast("Da bo ghim ung dung", data.value("ok", false));
+                refresh_extras_now_.store(true);
+                return;
+            }
+            if (c.cmd == "toggle_hud") {
+                bool vis = data.value("hud_visible", false);
+                {
+                    std::lock_guard<std::mutex> lk(data_mtx_);
+                    data_.hud_visible = vis;
+                }
+                push_toast(vis ? "Da hien Mini Hardware Bar" : "Da an Mini Hardware Bar", true);
+                return;
+            }
+            if (c.cmd == "retrain_ml" || c.cmd == "trigger_ai_classify") {
+                push_toast(data.value("message", "Da gui lenh"), data.value("started", true));
+                return;
+            }
+            if (c.cmd == "update_rules") {
+                push_toast("Da luu cau hinh Rules", true);
+                return;
+            }
+            if (c.cmd == "save_ai_profiles") {
+                push_toast("Da luu cau hinh Local AI & Extensions", true);
+                refresh_extras_now_.store(true);
+                return;
+            }
+            if (c.cmd == "storage_scan_start" || c.cmd == "storage_search" || c.cmd == "storage_ai_analyze") {
+                push_toast(data.value("message", "Da gui yeu cau quet"), data.value("started", true));
+                refresh_storage_now_.store(true);
+                return;
+            }
+            if (c.cmd == "storage_scan_cancel") {
+                push_toast("Da huy tac vu quet/tim kiem", true);
+                refresh_storage_now_.store(true);
+                return;
+            }
+        } catch (const std::exception& e) {
+            push_toast(std::string("Loi phan hoi ") + c.label + ": " + e.what(), false);
+        }
+    }
+
+    void worker_loop() {
+        ipc::IpcClient client;
+        int64_t next_snap_ms = 0;
+        int64_t next_extras_ms = 0;
+        int64_t next_storage_ms = 0;
+
+        while (running_.load()) {
+            // Drain command queue first for snappy UX
+            std::deque<IpcCommand> pending;
+            {
+                std::lock_guard<std::mutex> lk(cmd_mtx_);
+                pending.swap(cmd_queue_);
+            }
+            bool had_cmd = !pending.empty();
+            while (!pending.empty() && running_.load()) {
+                IpcCommand c = std::move(pending.front());
+                pending.pop_front();
+                auto resp = client.send_request(c.cmd, c.payload, 3500);
+                handle_command_response(c, resp);
+            }
+            if (had_cmd) {
+                next_snap_ms = 0;
+            }
+
+            int64_t now = ui_now_ms();
+            if (now >= next_snap_ms) {
+                auto resp = client.send_request("get_snapshot", nlohmann::json::object(), 1200);
+                if (resp.value("ok", false)) {
+                    parse_snapshot(resp.value("data", nlohmann::json::object()));
+                    next_snap_ms = ui_now_ms() + 1000;
+                } else {
+                    std::lock_guard<std::mutex> lk(data_mtx_);
+                    data_.connected = false;
+                    data_.last_error = resp.value("error", "Mat ket noi voi cl_daemon.exe");
+                    next_snap_ms = ui_now_ms() + 1500;
+                }
+            }
+
+            if (refresh_extras_now_.exchange(false) || now >= next_extras_ms) {
+                nlohmann::json inc = {{"include", nlohmann::json::array({"gpu_prefs", "startup_apps", "services", "ai_profiles"})}};
+                auto resp = client.send_request("query_extras", inc, 2000);
+                if (resp.value("ok", false)) {
+                    parse_extras(resp.value("data", nlohmann::json::object()));
+                }
+                next_extras_ms = ui_now_ms() + 5000;
+            }
+
+            bool storage_active = storage_tab_active_.load();
+            bool storage_busy = false;
+            {
+                std::lock_guard<std::mutex> lk(data_mtx_);
+                storage_busy = data_.storage_status.running || data_.storage_status.ai_busy;
+            }
+            if (refresh_storage_now_.exchange(false) ||
+                ((storage_active || storage_busy) && now >= next_storage_ms)) {
+                auto resp = client.send_request("storage_scan_status", nlohmann::json::object(), 1500);
+                if (resp.value("ok", false)) {
+                    try {
+                        StorageScanStatus st = resp.value("data", nlohmann::json::object()).get<StorageScanStatus>();
+                        std::lock_guard<std::mutex> lk(data_mtx_);
+                        data_.storage_status = std::move(st);
+                        storage_busy = data_.storage_status.running || data_.storage_status.ai_busy;
+                    } catch (...) {}
+                }
+                next_storage_ms = ui_now_ms() + (storage_busy ? 450 : 2500);
+            }
+
+            std::unique_lock<std::mutex> ulk(cmd_mtx_);
+            cv_.wait_for(ulk, std::chrono::milliseconds(100), [this]() {
+                return !running_.load() || !cmd_queue_.empty() || refresh_extras_now_.load() || refresh_storage_now_.load();
+            });
+        }
+    }
+
+    std::atomic<bool> running_{false};
+    std::atomic<bool> refresh_extras_now_{true};
+    std::atomic<bool> storage_tab_active_{false};
+    std::atomic<bool> refresh_storage_now_{false};
+    std::thread worker_;
+
+    std::mutex cmd_mtx_;
+    std::condition_variable cv_;
+    std::deque<IpcCommand> cmd_queue_;
+
+    std::mutex data_mtx_;
+    UiSnapshotData data_;
+    ToastMessage toast_;
+    GameScanState game_scan_;
+};
+
+// Panel render functions
+void render_panel_monitor(UiState& state, const UiSnapshotData& snap);
+void render_panel_processes(UiState& state, const UiSnapshotData& snap);
+void render_panel_background(UiState& state, const UiSnapshotData& snap);
+void render_panel_hardware_ai(UiState& state, const UiSnapshotData& snap);
+void render_panel_rules_ml(UiState& state, const UiSnapshotData& snap);
+void render_panel_approvals(UiState& state, const UiSnapshotData& snap);
+void render_panel_storage(UiState& state, const UiSnapshotData& snap);
+
+} // namespace cl::ui

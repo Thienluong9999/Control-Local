@@ -1,0 +1,37 @@
+{
+  "actions": [
+    { "controller": "gpu", "action": "set_gpu_pref", "default_tier": 2, "description": "Set HKCU DirectX UserGpuPreferences (1=iGPU, 2=dGPU, 0=default)" },
+    { "controller": "gpu", "action": "scan_game_dir", "default_tier": 0, "description": "Scan a directory for game executables excluding installers and crash reporters" },
+    { "controller": "gpu", "action": "list_gpu_prefs", "default_tier": 0, "description": "List UserGpuPreferences registry entries" },
+
+    { "controller": "local_ai", "action": "start_profile", "default_tier": 1, "description": "Launch a configured GGUF model profile or script/bat extension by id" },
+    { "controller": "local_ai", "action": "stop_ai", "default_tier": 1, "description": "Stop active Local AI processes and clean configured temporary directories" },
+    { "controller": "local_ai", "action": "status", "default_tier": 0, "description": "Query Local AI running state and idle duration" },
+    { "controller": "local_ai", "action": "list_profiles", "default_tier": 0, "description": "List configured Local AI model profiles and script extensions" },
+
+    { "controller": "memory", "action": "trim_process", "default_tier": 0, "description": "Empty working set of a non-protected background process" },
+    { "controller": "memory", "action": "trim_background_apps", "default_tier": 0, "description": "Trim working sets of eligible background processes above min_mb" },
+    { "controller": "memory", "action": "purge_standby", "default_tier": 1, "description": "Purge Windows standby memory list via cl_elevated.exe" },
+
+    { "controller": "power", "action": "set_plan", "default_tier": 0, "description": "Switch Windows power plan (high_perf|balanced|power_saver)" },
+    { "controller": "power", "action": "set_transparency", "default_tier": 0, "description": "Toggle Windows transparency effects (0|1)" },
+
+    { "controller": "service", "action": "start_service", "default_tier": 1, "description": "Start an optional allowlisted Windows service via cl_elevated.exe" },
+    { "controller": "service", "action": "stop_service", "default_tier": 1, "description": "Stop an optional allowlisted Windows service via cl_elevated.exe" },
+    { "controller": "service", "action": "query_services", "default_tier": 0, "description": "Query status of optional allowlisted Windows services" },
+
+    { "controller": "bg_apps", "action": "set_eco_qos", "default_tier": 0, "description": "Enable or disable Win11 Efficiency Mode (EcoQoS) for a background PID" },
+    { "controller": "bg_apps", "action": "pause_bg_group", "default_tier": 1, "description": "Gracefully close pause_on_heavy background apps and record for restore" },
+    { "controller": "bg_apps", "action": "restore_bg_group", "default_tier": 1, "description": "Relaunch previously paused background apps from data/paused_apps.json" },
+    { "controller": "bg_apps", "action": "set_bg_policy", "default_tier": 2, "description": "Set background policy (keep_alive|eco_trim|pause_on_heavy) for an executable" },
+    { "controller": "bg_apps", "action": "list_startup_apps", "default_tier": 0, "description": "List HKCU startup entries" },
+    { "controller": "bg_apps", "action": "toggle_startup_app", "default_tier": 2, "description": "Enable or disable an HKCU startup entry" },
+    { "controller": "bg_apps", "action": "kill_process", "default_tier": 2, "description": "Terminate a non-protected user process after confirmation" },
+
+    { "controller": "thermal", "action": "check_thermal", "default_tier": 0, "description": "Evaluate dGPU thermal state and sustain timer" },
+    { "controller": "thermal", "action": "thermal_protect", "default_tier": 1, "description": "Trigger thermal alert and optional AI stop on sustained high temperature" },
+
+    { "controller": "storage", "action": "delete_paths", "default_tier": 2, "description": "Move validated paths to Recycle Bin (default) or permanently delete when explicitly confirmed (user-only)" },
+    { "controller": "storage", "action": "open_in_explorer", "default_tier": 0, "description": "Reveal a file or folder in Windows Explorer" }
+  ]
+}

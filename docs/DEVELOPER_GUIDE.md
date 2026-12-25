@@ -1,0 +1,115 @@
+# Control Local — Developer & Maintainer Guide
+
+This guide covers repository layout, step-by-step extension recipes, build/test commands, thread-safety conventions, and non-negotiable security invariants.
+
+---
+
+## 1. Repository Layout
+
+```text
+Control Local/
+├── CMakeLists.txt
+├── LICENSE                          # Apache License 2.0
+├── README.md                        # Overview & User Guide
+├── docs/
+│   ├── ARCHITECTURE.md              # Runtime architecture & IPC reference
+│   └── DEVELOPER_GUIDE.md           # This file
+├── config/
+│   ├── actions.json                 # Action definitions & default SafetyTiers
+│   ├── ai_profiles.json             # Public template for GGUF / script profiles
+│   ├── ai_profiles.local.json       # Gitignored local overrides (user machine only)
+│   ├── ai_rules.md                  # System prompt for process classification
+│   ├── storage_ai_rules.md          # System prompt for manual storage advice
+│   ├── tool_grammar.gbnf            # GBNF schema for process/action proposals
+│   ├── storage_grammar.gbnf         # GBNF schema for storage advice
+│   ├── gatekeeper_model.json        # Embedded 16-feature Tiny-ML GBDT model
+│   ├── rules.json                   # Runtime thresholds & polling intervals
+│   └── safety_allowlist.json        # Allowlisted services & Anti-Cheat deny-list
+├── scripts/
+│   ├── build.ps1                    # CMake + MSVC Release/Debug builder
+│   ├── install_elevated_task.ps1    # 1-time UAC setup for ControlLocalElevated
+│   └── set_autostart.ps1            # Enable/disable HKCU Run auto-start for cl_daemon.exe
+├── src/
+│   ├── common/                      # Shared types, config loader, IPC, storage_match.hpp, Win32 helpers
+│   ├── controllers/                 # 8 IHwController implementations + registry
+│   ├── daemon/                      # Telemetry, Tiny-ML, SafetyGuard, AiBridge, StorageScanner, Tray/HUD
+│   ├── elevated/                    # cl_elevated.exe (strictly allowlisted, read-only storage)
+│   └── ui/                          # DX11 + Dear ImGui dashboard & panels (7 tabs)
+├── tests/                           # C++ unit & regression tests (CTest)
+└── tools/
+    └── train_gatekeeper.py          # Offline GBDT trainer (cold-start & telemetry retrain)
+```
+
+---
+
+## 2. Step-by-Step Extension Recipes
+
+### A. Adding a New `IHwController`
+1. Create `src/controllers/<name>_ctrl.cpp` implementing `IHwController` (`id()`, `supported_actions()`, `execute()`, `rollback()`).
+2. Declare the factory function in `src/controllers/controller_registry.hpp`.
+3. Add the `.cpp` file to `cl_core` in `CMakeLists.txt`.
+4. Add each action's default tier and description to `config/actions.json`.
+5. Register the controller instance in `src/daemon/main_daemon.cpp` via `registry.register_controller(...)`.
+6. Enforce `SafetyGuard` checks for any sensitive or destructive action and return a `rollback_token` if reversible.
+
+### B. Adding a New IPC Command
+1. Keep request/response JSON payloads compact (well under the `kMaxFrameBytes = 524288` 512 KB cap).
+2. Add any new structs and `to_json` / `from_json` helpers in `src/common/types.hpp` (using `json_get_opt` so missing keys stay safe).
+3. Add an `else if (cmd == "your_command")` handler in `src/daemon/main_daemon.cpp`.
+4. Respect lock acquisition order (see Section 4) and avoid blocking the IPC accept thread on long-running work (dispatch to a worker thread and poll status).
+5. Add a round-trip test in `tests/test_ipc_config.cpp` or a dedicated test file.
+
+### C. Adding a New UI Tab / Panel
+1. Create `src/ui/panels/panel_<name>.cpp` following the pattern in `src/ui/ui_state.hpp` (CMake auto-globs `src/ui/panels/*.cpp`).
+2. Add the sidebar entry and tab dispatch in `src/ui/main_ui.cpp` (plus optional `--tab=<name>` CLI support).
+3. Use `ImGuiListClipper` for any table or list that can exceed ~50 rows.
+4. Never call Win32 privileged APIs or filesystem deletion directly from `cl_ui.exe` — always go through `cl::ipc::IpcClient`.
+
+### D. Adding a Tiny-ML Feature / Retraining
+1. Update `TinyGatekeeper::extract_features()` in `src/daemon/tiny_ml.cpp` and `csv_header()` if changing feature count.
+2. Mirror the exact feature ordering and normalization in `tools/train_gatekeeper.py`.
+3. Update `tests/test_tiny_ml.cpp` to cover boundary inputs and verify inference latency stays sub-millisecond.
+4. Re-run `python tools/train_gatekeeper.py --cold-start` (or retrain from rotated telemetry CSVs) and verify `ctest`.
+
+### E. Adding an Allowlisted `cl_elevated.exe` Command
+1. Add a strictly scoped command handler in `src/elevated/main_elevated.cpp` (both `--from-task` JSON dispatch and optional CLI flag for testing).
+2. Validate the request `nonce`, parameters, and allowlist before performing any operation.
+3. Keep storage commands **strictly read-only** — never add `DeleteFileW`, `RemoveDirectoryW`, or `SHFileOperationW` to `cl_elevated.exe`.
+4. Write compact JSON output and exit immediately so `cl_elevated.exe` retains 0 MB RAM.
+
+---
+
+## 3. Build, Test & Verification Commands
+
+```powershell
+# Build Release (0 errors, 0 /W4 warnings expected)
+powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\build.ps1" -Config Release
+
+# Run full CTest suite (6/6 tests)
+ctest --test-dir "build" --output-on-failure
+
+# Check daemon RAM footprint (target: < 15 MB idle, 0 MiB dGPU VRAM)
+Get-Process cl_daemon -ErrorAction SilentlyContinue | Select-Object Name, @{N='RAM_MB';E={[math]::Round($_.WorkingSet64/1MB,1)}}
+nvidia-smi --query-gpu=memory.used,memory.free,utilization.gpu --format=csv
+```
+
+---
+
+## 4. Non-Negotiable Invariants
+
+1. **Lock Ordering:** When acquiring multiple daemon mutexes, always follow the strict order:
+   ```text
+   state_mtx -> profiles_mtx -> safety_mtx
+   ```
+   Never invert this order or hold UI/state locks while performing disk I/O, IPC round-trips, or spawning child processes.
+2. **Anti-Cheat Safety (Forbidden APIs):** Never introduce any of the following anywhere in tracked source code:
+   - `PROCESS_VM_READ`, `PROCESS_VM_WRITE`, `PROCESS_ALL_ACCESS`
+   - `WinRing0` or any kernel/Ring-0 driver
+   - `SetWindowsHook` / global keyboard-mouse hooks
+   - `CreateRemoteThread` or DLL injection
+3. **Storage & Privilege Separation:**
+   - `cl_elevated.exe` MUST contain zero file-deletion APIs.
+   - `storage/delete_paths` MUST reject any `origin != "user"` and validate every canonical path via `SafetyGuard::is_path_safe_to_delete()`.
+   - Permanent deletion MUST require both `permanent: true` and `confirm_permanent: true`.
+4. **Public Repository Hygiene:** Never commit personal paths, local model locations (`config/ai_profiles.local.json`), logs (`logs/`), runtime state (`data/`), or machine-specific hardware/app names.
+5. **Compiler Discipline:** Build with `/W4 /permissive- /utf-8` on MSVC C++20 and keep warnings at zero.

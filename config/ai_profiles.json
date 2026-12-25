@@ -1,0 +1,42 @@
+{
+  "llama_server_exe": "",
+  "classifier": {
+    "enabled": true,
+    "model_path": "",
+    "port": 8089,
+    "extra_args": "-ngl 99 -c 8192 -ctk q8_0 -ctv q8_0 -fa on --temp 0.1 -n 512",
+    "recommendation_note": "Recommended: a compact 3B-8B tool-calling / JSON-instruction GGUF model rather than a pure coding model."
+  },
+  "profiles": [
+    {
+      "id": "tool_model_example",
+      "name": "Example Tool-Calling Model (Port 8080)",
+      "kind": "gguf",
+      "enabled": false,
+      "model_path": "",
+      "script_path": "",
+      "args": "--host 127.0.0.1 --port 8080 -ngl 99 -c 16384 -ctk q4_0 -ctv q4_0 -fa on --jinja --temp 0.3",
+      "working_dir": "",
+      "show_console": false,
+      "stop_processes": ["llama-server.exe", "litellm.exe"],
+      "cleanup_dirs": [],
+      "companions": []
+    }
+  ],
+  "extensions": [
+    {
+      "id": "custom_script_example",
+      "name": "Custom Launcher (.bat / .ps1)",
+      "kind": "script",
+      "enabled": false,
+      "model_path": "",
+      "script_path": "",
+      "args": "",
+      "working_dir": "",
+      "show_console": true,
+      "stop_processes": ["llama-server.exe", "litellm.exe"],
+      "cleanup_dirs": [],
+      "companions": []
+    }
+  ]
+}
