@@ -1,4 +1,7 @@
 {
+  "auto_calibrated": false,
+  "ram_is_flex_dual": false,
+  "ram_dual_channel_limit_gb": 0.0,
   "ram_warn_gb": 15.5,
   "ram_critical_gb": 20.5,
   "self_shed_ram_free_gb": 2.5,

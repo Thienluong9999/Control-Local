@@ -20,6 +20,7 @@ namespace {
 constexpr UINT kMsgTrayIcon = WM_APP + 1;
 constexpr UINT kMsgUpdateUi = WM_APP + 2;
 constexpr int kHotkeyToggleHud = 1001;
+constexpr UINT_PTR kTimerTrimFlash = 3001;
 
 constexpr UINT kMenuToggleHud = 2001;
 constexpr UINT kMenuOpenUi = 2002;
@@ -104,20 +105,22 @@ HICON create_colored_dot_icon(COLORREF color) {
 }
 
 int icon_state_from_hud(const HudState& s) {
-    // 0=Green Auto, 1=Purple AI, 2=Orange Gaming/Shed, 3=Yellow Pending, 4=Gray Manual
+    // 0=Green Auto, 1=Purple AI, 2=Orange Gaming/Shed, 3=Yellow Pending, 4=Gray Manual, 5=Cyan Eco
     if (s.mode == OperatingMode::ManualPause) return 4;
     if (s.pending_count > 0) return 3;
     if (s.self_shed || s.mode == OperatingMode::Gaming) return 2;
     if (s.telemetry.ai_running || s.mode == OperatingMode::AiCoding) return 1;
+    if (s.mode == OperatingMode::Eco) return 5;
     return 0;
 }
 
 COLORREF icon_color_for_state(int st) {
     switch (st) {
-        case 1: return RGB(168, 85, 247);  // Purple AI
+        case 1: return RGB(168, 85, 247);  // Purple AI Work
         case 2: return RGB(249, 115, 22);  // Orange Gaming/Shed
         case 3: return RGB(234, 179, 8);   // Yellow Pending
         case 4: return RGB(148, 163, 184); // Gray Manual
+        case 5: return RGB(6, 182, 212);   // Cyan Eco
         default: return RGB(34, 197, 94);  // Green Auto
     }
 }
@@ -198,7 +201,7 @@ bool TrayAndHud::init(void* hinstance, TrayCallbacks callbacks) {
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = kMsgTrayIcon;
     nid.hIcon = ico;
-    wcscpy_s(nid.szTip, L"Control Local — AUTO");
+    wcscpy_s(nid.szTip, L"Control Local \u2014 Auto");
     Shell_NotifyIconW(NIM_ADD, &nid);
 
     // Mini Hardware Bar (pure Win32 layered topmost tool window, 0 RTX VRAM)
@@ -303,8 +306,8 @@ void TrayAndHud::update_tray_icon() {
         s = state_;
     }
     int st = icon_state_from_hud(s);
-    std::wstring tip = L"Control Local — " + win::utf8_to_wide(to_string(s.mode));
-    if (s.self_shed) tip += L" [SELF_SHED]";
+    std::wstring tip = L"Control Local \u2014 " + win::utf8_to_wide(mode_display_name(s.mode));
+    if (s.self_shed) tip += L" [SHED]";
     if (s.pending_count > 0) tip += L" [" + std::to_wstring(s.pending_count) + L" pending]";
 
     bool icon_changed = (st != last_icon_state_);
@@ -361,20 +364,20 @@ void TrayAndHud::show_tray_menu() {
         s = state_;
     }
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, kMenuToggleHud, L"Hien / An Hardware Bar (Ctrl+Alt+H)");
-    AppendMenuW(menu, MF_STRING, kMenuOpenUi, L"Mo Full UI");
+    AppendMenuW(menu, MF_STRING, kMenuToggleHud, L"Hi\u1EC7n / \u1EA8n Hardware Bar (Ctrl+Alt+H)");
+    AppendMenuW(menu, MF_STRING, kMenuOpenUi, L"M\u1EDF Full UI");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | (s.mode == OperatingMode::Auto ? MF_CHECKED : 0), kMenuModeAuto, L"Che do: Auto");
-    AppendMenuW(menu, MF_STRING | (s.mode == OperatingMode::Gaming ? MF_CHECKED : 0), kMenuModeGaming, L"Che do: Gaming");
-    AppendMenuW(menu, MF_STRING | (s.mode == OperatingMode::AiCoding ? MF_CHECKED : 0), kMenuModeAi, L"Che do: AI Coding");
-    AppendMenuW(menu, MF_STRING | (s.mode == OperatingMode::Eco ? MF_CHECKED : 0), kMenuModeEco, L"Che do: Eco");
-    AppendMenuW(menu, MF_STRING | (s.mode == OperatingMode::ManualPause ? MF_CHECKED : 0), kMenuModeManual, L"Che do: Manual Pause");
+    AppendMenuW(menu, MF_STRING | (s.mode == OperatingMode::Auto ? MF_CHECKED : 0), kMenuModeAuto, L"Ch\u1EBF \u0111\u1ED9: Auto");
+    AppendMenuW(menu, MF_STRING | (s.mode == OperatingMode::Gaming ? MF_CHECKED : 0), kMenuModeGaming, L"Ch\u1EBF \u0111\u1ED9: Gaming");
+    AppendMenuW(menu, MF_STRING | (s.mode == OperatingMode::AiCoding ? MF_CHECKED : 0), kMenuModeAi, L"Ch\u1EBF \u0111\u1ED9: AI Work");
+    AppendMenuW(menu, MF_STRING | (s.mode == OperatingMode::Eco ? MF_CHECKED : 0), kMenuModeEco, L"Ch\u1EBF \u0111\u1ED9: Eco");
+    AppendMenuW(menu, MF_STRING | (s.mode == OperatingMode::ManualPause ? MF_CHECKED : 0), kMenuModeManual, L"Ch\u1EBF \u0111\u1ED9: Manual");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kMenuTrimRam, L"Don RAM ngay");
-    AppendMenuW(menu, MF_STRING, kMenuStopAi, L"Tat nhanh Local AI");
-    AppendMenuW(menu, MF_STRING, kMenuToggleBg, s.bg_paused ? L"Khoi phuc App chay nen" : L"Tam dung App chay nen");
+    AppendMenuW(menu, MF_STRING, kMenuTrimRam, L"D\u1ECDn RAM ngay");
+    AppendMenuW(menu, MF_STRING, kMenuStopAi, L"T\u1EAFt nhanh Local AI");
+    AppendMenuW(menu, MF_STRING, kMenuToggleBg, s.bg_paused ? L"Kh\u00F4i ph\u1EE5c App ch\u1EA1y n\u1EC1n" : L"T\u1EA1m d\u1EEBng App ch\u1EA1y n\u1EC1n");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kMenuQuit, L"Thoat");
+    AppendMenuW(menu, MF_STRING, kMenuQuit, L"Tho\u00E1t");
 
     POINT pt{};
     GetCursorPos(&pt);
@@ -422,68 +425,120 @@ void TrayAndHud::paint_hud() {
     SetBkMode(mem, TRANSPARENT);
 
     int x = 8;
-    // Mode toggle pill
-    bool is_manual = (s.mode == OperatingMode::ManualPause);
-    COLORREF mode_bg = is_manual ? RGB(71, 85, 105)
-                     : s.self_shed ? RGB(154, 52, 18)
-                     : s.telemetry.ai_running ? RGB(88, 28, 135)
-                     : RGB(20, 83, 45);
-    const wchar_t* mode_txt = is_manual ? L"MANUAL" : s.self_shed ? L"SHED" : L"AUTO";
-    draw_pill(mem, {x, 5, x + 68, kHudHeight - 5}, mode_bg, RGB(94, 106, 126), mode_txt, RGB(248, 250, 252), font, 0, BTN_MODE);
-    x += 78;
+    // Mode pill (leftmost, unified color & label)
+    COLORREF mode_bg = RGB(22, 163, 74);
+    COLORREF mode_border = RGB(134, 239, 172);
+    const wchar_t* mode_txt = L"AUTO";
+    if (s.mode == OperatingMode::ManualPause) {
+        mode_bg = RGB(71, 85, 105);
+        mode_border = RGB(148, 163, 184);
+        mode_txt = L"MANUAL";
+    } else if (s.self_shed) {
+        mode_bg = RGB(194, 65, 12);
+        mode_border = RGB(251, 146, 60);
+        mode_txt = L"SHED";
+    } else if (s.mode == OperatingMode::Gaming) {
+        mode_bg = RGB(234, 88, 12);
+        mode_border = RGB(253, 186, 116);
+        mode_txt = L"GAMING";
+    } else if (s.mode == OperatingMode::AiCoding) {
+        mode_bg = RGB(147, 51, 234);
+        mode_border = RGB(216, 180, 254);
+        mode_txt = L"AI WORK";
+    } else if (s.mode == OperatingMode::Eco) {
+        mode_bg = RGB(8, 145, 178);
+        mode_border = RGB(103, 232, 249);
+        mode_txt = L"ECO";
+    }
+    draw_pill(mem, {x, 5, x + 78, kHudHeight - 5}, mode_bg, mode_border, mode_txt, RGB(248, 250, 252), font, 0, BTN_MODE);
+    x += 86;
 
     // CPU metric
     wchar_t buf[128]{};
     swprintf_s(buf, L"CPU %2.0f%%", s.telemetry.cpu_pct);
     SetTextColor(mem, RGB(226, 232, 240));
-    RECT r_cpu = {x, 0, x + 70, kHudHeight};
+    RECT r_cpu = {x, 0, x + 68, kHudHeight};
     DrawTextW(mem, buf, -1, &r_cpu, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     x += 74;
 
-    // RAM metric with Flex Dual-Channel color coding (<15 green, 15-20 yellow, >20 red)
-    COLORREF ram_col = (s.telemetry.ram_used_gb < 15.0) ? RGB(74, 222, 128)
-                     : (s.telemetry.ram_used_gb <= 20.0) ? RGB(250, 204, 21)
+    // RAM metric driven dynamically by calibrated RulesConfig
+    COLORREF ram_col = (s.telemetry.ram_used_gb < s.ram_warn_gb) ? RGB(74, 222, 128)
+                     : (s.telemetry.ram_used_gb < s.ram_critical_gb) ? RGB(250, 204, 21)
                      : RGB(248, 113, 113);
-    const wchar_t* ch_tag = s.telemetry.ram_used_gb < 15.0 ? L"Dual" : L"Single";
-    swprintf_s(buf, L"RAM %.1f/%.1fG (%s)", s.telemetry.ram_used_gb, s.telemetry.ram_total_gb, ch_tag);
+    if (s.ram_is_flex_dual && s.ram_dual_channel_limit_gb > 1.0) {
+        const wchar_t* ch_tag = (s.telemetry.ram_used_gb < s.ram_dual_channel_limit_gb) ? L"Dual" : L"Single";
+        swprintf_s(buf, L"RAM %.1f/%.1fG (%s)", s.telemetry.ram_used_gb, s.telemetry.ram_total_gb, ch_tag);
+    } else {
+        double pct = s.telemetry.ram_used_pct;
+        if (pct <= 0.0 && s.telemetry.ram_total_gb > 0.0) {
+            pct = (s.telemetry.ram_used_gb / s.telemetry.ram_total_gb) * 100.0;
+        }
+        swprintf_s(buf, L"RAM %.1f/%.1fG (%.0f%%)", s.telemetry.ram_used_gb, s.telemetry.ram_total_gb, pct);
+    }
     SetTextColor(mem, ram_col);
-    RECT r_ram = {x, 0, x + 150, kHudHeight};
+    RECT r_ram = {x, 0, x + 162, kHudHeight};
     DrawTextW(mem, buf, -1, &r_ram, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    x += 156;
+    x += 168;
 
-    // RTX metric
-    COLORREF gpu_col = (s.telemetry.rtx_temp_c >= 83.0) ? RGB(248, 113, 113) : RGB(196, 181, 253);
+    // GPU metric (dynamic thermal threshold, vendor-neutral label)
+    COLORREF gpu_col = (s.telemetry.rtx_temp_c >= s.thermal_warn_c) ? RGB(248, 113, 113) : RGB(196, 181, 253);
     if (s.telemetry.nvml_available) {
-        swprintf_s(buf, L"RTX %.0fC %.1f/%.1fG %.0fW",
+        swprintf_s(buf, L"GPU %.0fC %.1f/%.1fG %.0fW",
                    s.telemetry.rtx_temp_c,
                    s.telemetry.rtx_vram_used_mb / 1024.0,
                    s.telemetry.rtx_vram_total_mb / 1024.0,
                    s.telemetry.rtx_power_w);
     } else {
-        swprintf_s(buf, L"RTX N/A");
+        swprintf_s(buf, L"GPU N/A");
     }
     SetTextColor(mem, gpu_col);
-    RECT r_gpu = {x, 0, x + 190, kHudHeight};
+    RECT r_gpu = {x, 0, x + 196, kHudHeight};
     DrawTextW(mem, buf, -1, &r_gpu, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    x += 196;
+    x += 202;
 
-    // 1-click quick action buttons
-    draw_pill(mem, {x, 5, x + 54, kHudHeight - 5}, RGB(38, 46, 60), RGB(71, 85, 105), L"Game", RGB(253, 186, 116), font, 1, BTN_GAME);
-    x += 60;
-    draw_pill(mem, {x, 5, x + 40, kHudHeight - 5}, RGB(38, 46, 60), RGB(71, 85, 105), L"AI", RGB(216, 180, 254), font, 2, BTN_AI);
-    x += 46;
-    draw_pill(mem, {x, 5, x + 50, kHudHeight - 5}, RGB(38, 46, 60), RGB(71, 85, 105), L"Trim", RGB(134, 239, 172), font, 3, BTN_TRIM);
-    x += 56;
-    draw_pill(mem, {x, 5, x + 40, kHudHeight - 5}, s.bg_paused ? RGB(113, 63, 18) : RGB(38, 46, 60), RGB(71, 85, 105), L"Bg", RGB(226, 232, 240), font, 4, BTN_BG);
-    x += 52;
+    // 1-click quick action buttons with active mode highlights
+    bool gaming_on = (s.mode == OperatingMode::Gaming);
+    draw_pill(mem, {x, 5, x + 66, kHudHeight - 5},
+              gaming_on ? RGB(234, 88, 12) : RGB(38, 46, 60),
+              gaming_on ? RGB(255, 255, 255) : RGB(71, 85, 105),
+              L"Gaming",
+              gaming_on ? RGB(255, 255, 255) : RGB(253, 186, 116),
+              font, 1, BTN_GAME);
+    x += 72;
+
+    bool ai_on = (s.mode == OperatingMode::AiCoding);
+    draw_pill(mem, {x, 5, x + 44, kHudHeight - 5},
+              ai_on ? RGB(147, 51, 234) : RGB(38, 46, 60),
+              ai_on ? RGB(255, 255, 255) : RGB(71, 85, 105),
+              L"AI",
+              ai_on ? RGB(255, 255, 255) : RGB(216, 180, 254),
+              font, 2, BTN_AI);
+    x += 50;
+
+    bool trim_flashing = (win::now_epoch_ms() < trim_flash_until_ms_);
+    draw_pill(mem, {x, 5, x + 52, kHudHeight - 5},
+              trim_flashing ? RGB(22, 163, 74) : RGB(38, 46, 60),
+              trim_flashing ? RGB(134, 239, 172) : RGB(71, 85, 105),
+              trim_flashing ? L"OK \u2713" : L"Trim",
+              trim_flashing ? RGB(255, 255, 255) : RGB(134, 239, 172),
+              font, 3, BTN_TRIM);
+    x += 58;
+
+    draw_pill(mem, {x, 5, x + 58, kHudHeight - 5},
+              s.bg_paused ? RGB(180, 83, 9) : RGB(38, 46, 60),
+              s.bg_paused ? RGB(251, 191, 36) : RGB(71, 85, 105),
+              s.bg_paused ? L"Bg:ON" : L"Bg",
+              s.bg_paused ? RGB(255, 255, 255) : RGB(226, 232, 240),
+              font, 4, BTN_BG);
+    x += 66;
 
     // Pending badge
     wchar_t pbuf[32]{};
     swprintf_s(pbuf, L"%zu!", s.pending_count);
     COLORREF pbg = s.pending_count > 0 ? RGB(161, 98, 7) : RGB(30, 36, 46);
     COLORREF pfg = s.pending_count > 0 ? RGB(254, 240, 138) : RGB(148, 163, 184);
-    draw_pill(mem, {x, 5, x + 42, kHudHeight - 5}, pbg, RGB(71, 85, 105), pbuf, pfg, font, 5, BTN_PENDING);
-    x += 48;
+    draw_pill(mem, {x, 5, x + 44, kHudHeight - 5}, pbg, RGB(71, 85, 105), pbuf, pfg, font, 5, BTN_PENDING);
+    x += 50;
 
     // Open UI button
     draw_pill(mem, {x, 5, client.right - 8, kHudHeight - 5}, RGB(30, 64, 175), RGB(96, 165, 250), L"UI", RGB(248, 250, 252), font, 6, BTN_UI);
@@ -514,13 +569,23 @@ void TrayAndHud::handle_hud_click(int x, int y) {
                 cur = state_.mode;
             }
             if (cb_.on_set_mode) {
-                cb_.on_set_mode(cur == OperatingMode::ManualPause ? OperatingMode::Auto : OperatingMode::ManualPause);
+                OperatingMode next = (cur == OperatingMode::Auto)
+                                         ? OperatingMode::ManualPause
+                                         : OperatingMode::Auto;
+                cb_.on_set_mode(next);
             }
             break;
         }
         case BTN_GAME: if (cb_.on_start_game_mode) cb_.on_start_game_mode(); break;
         case BTN_AI: if (cb_.on_start_ai_mode) cb_.on_start_ai_mode(); break;
-        case BTN_TRIM: if (cb_.on_trim_ram) cb_.on_trim_ram(); break;
+        case BTN_TRIM:
+            trim_flash_until_ms_ = win::now_epoch_ms() + 1500;
+            if (hud_hwnd_) {
+                SetTimer(static_cast<HWND>(hud_hwnd_), kTimerTrimFlash, 1600, nullptr);
+                InvalidateRect(static_cast<HWND>(hud_hwnd_), nullptr, FALSE);
+            }
+            if (cb_.on_trim_ram) cb_.on_trim_ram();
+            break;
         case BTN_BG: if (cb_.on_toggle_bg_pause) cb_.on_toggle_bg_pause(); break;
         case BTN_PENDING:
             if (cb_.on_open_approvals) cb_.on_open_approvals();
@@ -609,6 +674,13 @@ long long __stdcall TrayAndHud::hud_wnd_proc(void* hwnd_p, unsigned int msg, uns
     if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
 
     switch (msg) {
+        case WM_TIMER:
+            if (wp == kTimerTrimFlash) {
+                KillTimer(hwnd, kTimerTrimFlash);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
         case WM_PAINT:
             self->paint_hud();
             return 0;

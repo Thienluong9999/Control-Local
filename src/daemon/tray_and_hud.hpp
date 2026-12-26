@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -17,6 +18,11 @@ struct HudState {
     bool bg_paused = false;
     bool hud_visible = true;
     bool auto_hide_fullscreen = true;
+    double ram_warn_gb = 15.5;
+    double ram_critical_gb = 20.5;
+    double thermal_warn_c = 83.0;
+    bool ram_is_flex_dual = false;
+    double ram_dual_channel_limit_gb = 0.0;
 };
 
 struct TrayCallbacks {
@@ -76,6 +82,7 @@ private:
     int drag_start_y_ = 0;
     int drag_win_x_ = 0;
     int drag_win_y_ = 0;
+    int64_t trim_flash_until_ms_ = 0;
     int last_icon_state_ = -1;
     std::wstring last_tray_tip_;
 };

@@ -84,8 +84,8 @@ int main() {
     CL_CHECK(guard.is_protected_process(1234, "C:\\Games\\Foo.exe", 1234, "", false));
 
     // 3. user_pinned blocks non-user changes (case/slash invariant)
-    profiler.pin_app("D:\\Wuthering Waves Game\\Client-Win64-Shipping.exe", 2, "keep_alive", "game");
-    cl::ActionRequest ai_gpu{"gpu", "set_gpu_pref", "d:/wuthering waves game/client-win64-shipping.exe", {{"gpu_pref", 1}}, "spark_ai", "test"};
+    profiler.pin_app("D:\\Games\\SampleGame\\Client-Win64-Shipping.exe", 2, "keep_alive", "game");
+    cl::ActionRequest ai_gpu{"gpu", "set_gpu_pref", "d:/games/samplegame/client-win64-shipping.exe", {{"gpu_pref", 1}}, "spark_ai", "test"};
     auto res_pinned = guard.submit(ai_gpu, reg, cl::OperatingMode::Auto, 0, "");
     CL_CHECK(!res_pinned.ok);
     CL_CHECK(gpu_raw->executed_count == 0);
@@ -174,7 +174,7 @@ int main() {
 
     // 8. enqueue_proposal blocks pinned set_bg_policy & non-allowlisted service
     auto p_pin_bg = guard.enqueue_proposal(
-        {"bg_apps", "set_bg_policy", "D:\\Wuthering Waves Game\\Client-Win64-Shipping.exe", {{"bg_policy", "pause_on_heavy"}}, "spark_ai", "bad"},
+        {"bg_apps", "set_bg_policy", "D:\\Games\\SampleGame\\Client-Win64-Shipping.exe", {{"bg_policy", "pause_on_heavy"}}, "spark_ai", "bad"},
         "bad", "game", 0.9, cl::OperatingMode::Auto, 0, "");
     CL_CHECK(!p_pin_bg.has_value());
     auto p_bad_svc = guard.enqueue_proposal(

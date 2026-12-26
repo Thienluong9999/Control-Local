@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import argparse
 import csv
+import ctypes
 import json
 import math
 import os
 import random
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Dict, List, Sequence, Tuple
@@ -36,23 +38,132 @@ RULE_ACTION = 1
 WAKE_AI_CLASSIFY = 2
 SELF_SHED = 3
 
-RAM_TOTAL_GB = 24.0
-VRAM_TOTAL_MB = 3965.0
+RAM_TOTAL_GB = 16.0
+VRAM_TOTAL_MB = 4096.0
+RAM_WARN_FREE_GB = 4.8
+RAM_CRIT_FREE_GB = 2.0
+RAM_RULE_FREE_GB = 2.5
+RAM_RULE_HIGH_FREE_GB = 5.5
+RAM_BG_HIGH_FREE_GB = 7.0
+WAKE_RAM_FREE_GB = 3.5
+WAKE_VRAM_FREE_MB = 2662.0
 
-CRITICAL_THRESHOLDS: Dict[int, List[float]] = {
-    2: [2.5, 3.5, 5.0, 8.2],
-    5: [3100.0],
-    6: [85.0],
-    7: [83.0],
-    8: [0.5],
-    9: [0.5, 1.5],
-    10: [0.5],
-    11: [0.5],
-    12: [20.0],
-    13: [0.5],
-    14: [0.4, 1.8],
-    15: [0.5],
-}
+CRITICAL_THRESHOLDS: Dict[int, List[float]] = {}
+
+
+def _clamp(v: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, v))
+
+
+def detect_host_hardware() -> Tuple[float, float]:
+    """Detect physical RAM (GB) and NVIDIA dGPU VRAM (MB) using stdlib ctypes/nvml/nvidia-smi."""
+    ram_gb = 16.0
+    vram_mb = 4096.0
+
+    # 1. Detect physical RAM via Windows GlobalMemoryStatusEx
+    if sys.platform == "win32":
+        try:
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            ms = MEMORYSTATUSEX()
+            ms.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)) and ms.ullTotalPhys > 0:
+                ram_gb = round(ms.ullTotalPhys / (1024.0 ** 3), 2)
+        except Exception:
+            pass
+
+    # 2. Detect NVIDIA VRAM via nvml.dll, then nvidia-smi fallback
+    detected_vram = False
+    if sys.platform == "win32":
+        try:
+            class NvmlMemory(ctypes.Structure):
+                _fields_ = [
+                    ("total", ctypes.c_ulonglong),
+                    ("free", ctypes.c_ulonglong),
+                    ("used", ctypes.c_ulonglong),
+                ]
+
+            nvml = ctypes.WinDLL("nvml.dll")
+            if nvml.nvmlInit_v2() == 0:
+                try:
+                    dev = ctypes.c_void_p()
+                    if nvml.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(dev)) == 0:
+                        mem = NvmlMemory()
+                        if nvml.nvmlDeviceGetMemoryInfo(dev, ctypes.byref(mem)) == 0 and mem.total > 0:
+                            vram_mb = round(mem.total / (1024.0 ** 2), 1)
+                            detected_vram = True
+                finally:
+                    nvml.nvmlShutdown()
+        except Exception:
+            pass
+
+    if not detected_vram:
+        try:
+            proc = subprocess.run(
+                ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                first = proc.stdout.strip().splitlines()[0].strip()
+                val = float(first)
+                if val > 0:
+                    vram_mb = round(val, 1)
+        except Exception:
+            pass
+
+    return ram_gb, vram_mb
+
+
+def configure_hardware(ram_gb: float, vram_mb: float) -> None:
+    """Scale all oracle, synthetic generation, threshold, and test invariants to (ram_gb, vram_mb)."""
+    global RAM_TOTAL_GB, VRAM_TOTAL_MB
+    global RAM_WARN_FREE_GB, RAM_CRIT_FREE_GB, RAM_RULE_FREE_GB, RAM_RULE_HIGH_FREE_GB, RAM_BG_HIGH_FREE_GB
+    global WAKE_RAM_FREE_GB, WAKE_VRAM_FREE_MB, CRITICAL_THRESHOLDS
+
+    RAM_TOTAL_GB = max(4.0, float(ram_gb))
+    VRAM_TOTAL_MB = max(0.0, float(vram_mb))
+
+    RAM_WARN_FREE_GB = round(RAM_TOTAL_GB * 0.30, 2)
+    RAM_CRIT_FREE_GB = round(_clamp(RAM_TOTAL_GB * 0.12, 1.5, 4.0), 2)
+    RAM_RULE_FREE_GB = round(max(RAM_CRIT_FREE_GB + 0.5, RAM_TOTAL_GB * 0.15), 2)
+    RAM_RULE_HIGH_FREE_GB = round(RAM_WARN_FREE_GB * 1.15, 2)
+    RAM_BG_HIGH_FREE_GB = round(RAM_TOTAL_GB * 0.44, 2)
+    WAKE_RAM_FREE_GB = round(_clamp(RAM_TOTAL_GB * 0.22, 3.0, 8.0), 2)
+    WAKE_VRAM_FREE_MB = round(_clamp(VRAM_TOTAL_MB * 0.65, 1500.0, 4500.0), 1) if VRAM_TOTAL_MB > 500.0 else 0.0
+
+    ram_thr = sorted({RAM_CRIT_FREE_GB, RAM_RULE_FREE_GB, WAKE_RAM_FREE_GB, RAM_RULE_HIGH_FREE_GB, RAM_BG_HIGH_FREE_GB})
+    vram_thr = [WAKE_VRAM_FREE_MB] if VRAM_TOTAL_MB > 500.0 else [0.0]
+    CRITICAL_THRESHOLDS = {
+        2: ram_thr,
+        5: vram_thr,
+        6: [85.0],
+        7: [83.0],
+        8: [0.5],
+        9: [0.5, 1.5],
+        10: [0.5],
+        11: [0.5],
+        12: [20.0],
+        13: [0.5],
+        14: [0.4, 1.8],
+        15: [0.5],
+    }
+
+
+configure_hardware(RAM_TOTAL_GB, VRAM_TOTAL_MB)
 
 
 def project_root() -> Path:
@@ -60,7 +171,7 @@ def project_root() -> Path:
 
 
 def oracle_label(f: Sequence[float]) -> int:
-    """Deterministic ground-truth policy calibrated for dual-GPU laptops."""
+    """Deterministic ground-truth policy scaled to active host RAM/VRAM profile."""
     ram_free = f[2]
     vram_free = f[5]
     gpu_util = f[6]
@@ -77,17 +188,18 @@ def oracle_label(f: Sequence[float]) -> int:
     if manual:
         return IDLE_NOOP
 
-    if (is_fs and fg_cls == 1) or ram_free < 2.5 or (gpu_util > 85.0 and (ai_run or is_fs or fg_cls == 1)) or (gpu_temp >= 83.0 and ai_run):
+    if (is_fs and fg_cls == 1) or ram_free < RAM_CRIT_FREE_GB or (gpu_util > 85.0 and (ai_run or is_fs or fg_cls == 1)) or (gpu_temp >= 83.0 and ai_run):
         return SELF_SHED
 
     if ai_run and (ai_idle >= 20.0 or on_batt):
         return RULE_ACTION
-    if ram_free < 3.5 or (ram_free < 8.2 and bg_heavy_ram >= 0.4):
+    if ram_free < RAM_RULE_FREE_GB or (ram_free < RAM_RULE_HIGH_FREE_GB and bg_heavy_ram >= 0.4):
         return RULE_ACTION
-    if bg_heavy_ram >= 1.8 and ram_free < 10.5:
+    if bg_heavy_ram >= 1.8 and ram_free < RAM_BG_HIGH_FREE_GB:
         return RULE_ACTION
 
-    if unk_heavy >= 1.0 and ram_free > 5.0 and vram_free > 3100.0 and not is_fs and not on_batt:
+    vram_ok = True if VRAM_TOTAL_MB <= 500.0 else (vram_free > WAKE_VRAM_FREE_MB)
+    if unk_heavy >= 1.0 and ram_free > WAKE_RAM_FREE_GB and vram_ok and not is_fs and not on_batt:
         return WAKE_AI_CLASSIFY
 
     return IDLE_NOOP
@@ -99,12 +211,21 @@ def generate_synthetic_rows(n_samples: int = 5000, seed: int = 42) -> Tuple[List
     y: List[int] = []
     w: List[float] = []
 
+    has_dgpu = VRAM_TOTAL_MB > 500.0
+    vram_low_max = max(0.0, VRAM_TOTAL_MB - WAKE_VRAM_FREE_MB - 120.0) if has_dgpu else 0.0
+    vram_low_hi = max(50.0, vram_low_max) if has_dgpu else 0.0
+    vram_mid_lo = max(0.0, VRAM_TOTAL_MB - WAKE_VRAM_FREE_MB + 80.0) if has_dgpu else 0.0
+    vram_mid_hi = max(vram_mid_lo + 1.0, VRAM_TOTAL_MB * 0.96) if has_dgpu else 0.0
+
+    safe_ram_lo = min(RAM_TOTAL_GB * 0.85, max(WAKE_RAM_FREE_GB + 0.3, RAM_RULE_HIGH_FREE_GB + 0.2))
+    safe_ram_hi = max(safe_ram_lo + 0.5, RAM_TOTAL_GB * 0.88)
+
     for i in range(n_samples):
         scenario = i % 10
         cpu_pct = rng.uniform(2, 65)
-        ram_free = rng.uniform(4.5, 17.5)
+        ram_free = rng.uniform(safe_ram_lo, safe_ram_hi)
         ram_delta = rng.gauss(0.0, 0.35)
-        vram_used = rng.uniform(50, 750)
+        vram_used = rng.uniform(0.0, vram_low_hi) if has_dgpu else 0.0
         gpu_util = rng.uniform(0, 35)
         gpu_temp = rng.uniform(38, 62)
         is_fs = 0.0
@@ -113,20 +234,20 @@ def generate_synthetic_rows(n_samples: int = 5000, seed: int = 42) -> Tuple[List
         ai_run = 0.0
         ai_idle = 0.0
         on_batt = 1.0 if rng.random() < 0.15 else 0.0
-        bg_heavy_ram = rng.uniform(0.0, 0.7)
+        bg_heavy_ram = rng.uniform(0.0, 0.38)
         manual = 1.0 if rng.random() < 0.05 else 0.0
 
         if scenario in (0, 1):
             fg_cls = float(rng.choice([0, 3, 4, 5]))
-            ram_free = rng.uniform(5.5, 17.0)
-            vram_used = rng.uniform(50, 800)
+            ram_free = rng.uniform(safe_ram_lo, safe_ram_hi)
+            vram_used = rng.uniform(0.0, vram_low_hi) if has_dgpu else 0.0
             gpu_util = rng.uniform(0, 30)
             gpu_temp = rng.uniform(38, 58)
             manual = 0.0 if rng.random() < 0.92 else 1.0
         elif scenario == 2:
             cpu_pct = rng.uniform(5, 95)
-            ram_free = rng.uniform(1.5, 16.0)
-            vram_used = rng.uniform(50, 3900)
+            ram_free = rng.uniform(0.5, RAM_TOTAL_GB * 0.72)
+            vram_used = rng.uniform(50.0, vram_mid_hi) if has_dgpu else 0.0
             gpu_util = rng.uniform(0, 99)
             gpu_temp = rng.uniform(40, 88)
             is_fs = 1.0
@@ -138,46 +259,48 @@ def generate_synthetic_rows(n_samples: int = 5000, seed: int = 42) -> Tuple[List
             sub = rng.randint(0, 2)
             manual = 0.0
             if sub == 0:
-                ram_free = rng.uniform(0.3, 2.45)
+                ram_free = rng.uniform(0.2, max(0.3, RAM_CRIT_FREE_GB - 0.05))
                 bg_heavy_ram = rng.uniform(0.0, 3.0)
-                vram_used = rng.uniform(100, 3500)
+                vram_used = rng.uniform(100.0, vram_mid_hi) if has_dgpu else 0.0
             elif sub == 1:
                 gpu_util = rng.uniform(85.5, 100.0)
                 ai_run = 1.0
-                vram_used = rng.uniform(2200, 3900)
+                vram_used = rng.uniform(vram_mid_lo, vram_mid_hi) if has_dgpu else 0.0
                 gpu_temp = rng.uniform(45, 86)
+                ram_free = rng.uniform(RAM_CRIT_FREE_GB + 0.3, RAM_TOTAL_GB * 0.7)
             else:
                 gpu_temp = rng.uniform(83.1, 93.0)
                 ai_run = 1.0
                 gpu_util = rng.uniform(0, 99)
-                vram_used = rng.uniform(100, 3850)
-                ram_free = rng.uniform(3.0, 14.0)
+                vram_used = rng.uniform(100.0, vram_mid_hi) if has_dgpu else 0.0
+                ram_free = rng.uniform(RAM_CRIT_FREE_GB + 0.3, RAM_TOTAL_GB * 0.7)
         elif scenario in (4, 5):
             sub = rng.randint(0, 2)
             manual = 0.0
             is_fs = 0.0
             if sub == 0:
-                ram_free = rng.uniform(2.6, 8.0)
+                hi = max(RAM_CRIT_FREE_GB + 0.25, RAM_RULE_HIGH_FREE_GB - 0.1)
+                ram_free = rng.uniform(RAM_CRIT_FREE_GB + 0.1, hi)
                 bg_heavy_ram = rng.uniform(0.45, 3.5)
-                vram_used = rng.uniform(100, 1200)
+                vram_used = rng.uniform(0.0, vram_low_hi) if has_dgpu else 0.0
             elif sub == 1:
                 ai_run = 1.0
                 ai_idle = rng.uniform(20.1, 60.0)
-                ram_free = rng.uniform(3.0, 10.0)
-                vram_used = rng.uniform(1800, 3600)
+                ram_free = rng.uniform(RAM_CRIT_FREE_GB + 0.3, RAM_TOTAL_GB * 0.65)
+                vram_used = rng.uniform(vram_mid_lo, vram_mid_hi) if has_dgpu else 0.0
                 gpu_temp = rng.uniform(45, 76)
                 gpu_util = rng.uniform(0, 20)
             else:
                 ai_run = 1.0
                 on_batt = 1.0
-                ram_free = rng.uniform(3.0, 10.0)
-                vram_used = rng.uniform(1800, 3600)
+                ram_free = rng.uniform(RAM_CRIT_FREE_GB + 0.3, RAM_TOTAL_GB * 0.65)
+                vram_used = rng.uniform(vram_mid_lo, vram_mid_hi) if has_dgpu else 0.0
                 gpu_temp = rng.uniform(45, 75)
                 gpu_util = rng.uniform(0, 40)
         elif scenario in (6, 7):
             unk_heavy = float(rng.randint(1, 3))
-            ram_free = rng.uniform(5.2, 16.5)
-            vram_used = rng.uniform(50, 820)
+            ram_free = rng.uniform(safe_ram_lo, safe_ram_hi)
+            vram_used = rng.uniform(0.0, vram_low_hi) if has_dgpu else 0.0
             gpu_util = rng.uniform(0, 50)
             gpu_temp = rng.uniform(38, 65)
             is_fs = 0.0
@@ -188,32 +311,34 @@ def generate_synthetic_rows(n_samples: int = 5000, seed: int = 42) -> Tuple[List
         elif scenario == 8:
             unk_heavy = float(rng.randint(1, 2))
             manual = 0.0
-            sub = rng.randint(0, 3)
+            sub = rng.randint(0, 3 if has_dgpu else 2)
             if sub == 0:
-                ram_free = rng.uniform(2.6, 4.9)
+                hi = max(RAM_CRIT_FREE_GB + 0.15, WAKE_RAM_FREE_GB - 0.1)
+                ram_free = rng.uniform(min(RAM_CRIT_FREE_GB + 0.05, hi - 0.05), hi)
             elif sub == 1:
-                vram_used = rng.uniform(900, 2800)
-            elif sub == 2:
                 on_batt = 1.0
-                ram_free = rng.uniform(6.0, 15.0)
-                vram_used = rng.uniform(50, 700)
-            else:
+                ram_free = rng.uniform(safe_ram_lo, safe_ram_hi)
+                vram_used = rng.uniform(0.0, vram_low_hi) if has_dgpu else 0.0
+            elif sub == 2:
                 is_fs = 1.0
                 fg_cls = float(rng.choice([0, 1, 5]))
-                ram_free = rng.uniform(6.0, 15.0)
-                vram_used = rng.uniform(50, 700)
+                ram_free = rng.uniform(safe_ram_lo, safe_ram_hi)
+                vram_used = rng.uniform(0.0, vram_low_hi) if has_dgpu else 0.0
+            else:
+                vram_used = rng.uniform(vram_mid_lo, vram_mid_hi)
+                ram_free = rng.uniform(safe_ram_lo, safe_ram_hi)
         else:
             if rng.random() < 0.6:
                 manual = 1.0
                 unk_heavy = float(rng.randint(0, 2))
-                ram_free = rng.uniform(1.5, 16.0)
+                ram_free = rng.uniform(RAM_CRIT_FREE_GB * 0.6, safe_ram_hi)
                 is_fs = float(rng.randint(0, 1))
                 fg_cls = float(rng.choice([0, 1, 2, 3, 4, 5]))
                 ai_run = float(rng.randint(0, 1))
             else:
                 manual = 0.0
-                ram_free = rng.uniform(2.0, 6.0)
-                vram_used = rng.uniform(600, 1200)
+                ram_free = rng.uniform(RAM_CRIT_FREE_GB * 0.8, max(WAKE_RAM_FREE_GB + 1.0, RAM_WARN_FREE_GB))
+                vram_used = rng.uniform(vram_low_hi * 0.5, vram_mid_hi * 0.7) if has_dgpu else 0.0
                 gpu_temp = rng.uniform(75, 86)
                 gpu_util = rng.uniform(70, 92)
                 ai_run = float(rng.randint(0, 1))
@@ -425,6 +550,8 @@ def train_gbdt_pure(
         "num_features": NUM_FEATURES,
         "num_classes": NUM_CLASSES,
         "learning_rate": learning_rate,
+        "calibrated_ram_gb": round(RAM_TOTAL_GB, 2),
+        "calibrated_vram_mb": round(VRAM_TOTAL_MB, 1),
         "base_scores": [round(v, 6) for v in base_scores],
         "trees": trees,
     }
@@ -545,19 +672,22 @@ def train_gbdt_numpy(
         "num_features": NUM_FEATURES,
         "num_classes": NUM_CLASSES,
         "learning_rate": learning_rate,
+        "calibrated_ram_gb": round(RAM_TOTAL_GB, 2),
+        "calibrated_vram_mb": round(VRAM_TOTAL_MB, 1),
         "base_scores": [round(float(v), 6) for v in base_scores],
         "trees": trees,
     }
 
 
 def make_vec(**kw: float) -> List[float]:
+    default_vram_used = min(200.0, VRAM_TOTAL_MB * 0.08) if VRAM_TOTAL_MB > 500.0 else 0.0
     d = {
         "cpu_pct": 15.0,
         "ram_used_pct": 45.0,
-        "ram_free_gb": 13.0,
+        "ram_free_gb": max(WAKE_RAM_FREE_GB + 1.5, RAM_TOTAL_GB * 0.55),
         "ram_delta_30s_gb": 0.0,
-        "vram_used_mb": 200.0,
-        "vram_free_mb": 3765.0,
+        "vram_used_mb": default_vram_used,
+        "vram_free_mb": max(0.0, VRAM_TOTAL_MB - default_vram_used),
         "gpu_util_pct": 8.0,
         "gpu_temp_c": 46.0,
         "is_fullscreen": 0.0,
@@ -581,24 +711,38 @@ def make_vec(**kw: float) -> List[float]:
 
 
 def run_safety_regression_suite(model: Dict) -> Tuple[bool, List[str]]:
+    has_dgpu = VRAM_TOTAL_MB > 500.0
+    ram_safe = max(WAKE_RAM_FREE_GB + 1.5, RAM_RULE_HIGH_FREE_GB + 1.0, RAM_TOTAL_GB * 0.55)
+    ram_rule = max(RAM_CRIT_FREE_GB + 0.35, min(RAM_WARN_FREE_GB * 0.85, RAM_RULE_HIGH_FREE_GB - 0.35))
+    ram_crit_low = max(0.4, RAM_CRIT_FREE_GB * 0.6)
+    ram_crit_edge = max(0.6, RAM_CRIT_FREE_GB * 0.88)
+    ram_low_wake = max(RAM_CRIT_FREE_GB + 0.2, WAKE_RAM_FREE_GB * 0.7)
+    vram_ok_used = min(250.0, VRAM_TOTAL_MB * 0.08) if has_dgpu else 0.0
+    vram_ai_used = max(0.0, VRAM_TOTAL_MB - WAKE_VRAM_FREE_MB * 0.55) if has_dgpu else 0.0
+    vram_low_case = (
+        ("no_wake_ai_low_vram", make_vec(unknown_heavy_count=1, ram_free_gb=ram_safe, vram_used_mb=vram_ai_used), lambda p: p != WAKE_AI_CLASSIFY)
+        if has_dgpu
+        else ("no_wake_ai_low_vram_igpu_noop", make_vec(unknown_heavy_count=1, ram_free_gb=ram_safe, vram_used_mb=0.0), lambda p: p != SELF_SHED)
+    )
+
     cases = [
-        ("normal_coding_idle", make_vec(fg_app_class=3, ram_free_gb=12.0), lambda p: p == IDLE_NOOP),
-        ("fullscreen_game_shed", make_vec(is_fullscreen=1, fg_app_class=1, ram_free_gb=9.0, gpu_util_pct=70), lambda p: p == SELF_SHED),
-        ("fullscreen_game_with_ai_shed", make_vec(is_fullscreen=1, fg_app_class=1, ai_running=1, ram_free_gb=6.0), lambda p: p == SELF_SHED),
-        ("ram_critical_1_5gb_shed", make_vec(ram_free_gb=1.5, bg_heavy_ram_gb=2.0), lambda p: p == SELF_SHED),
-        ("ram_critical_2_2gb_shed", make_vec(ram_free_gb=2.2, vram_used_mb=300), lambda p: p == SELF_SHED),
-        ("gpu_sustained_high_ai_shed", make_vec(ai_running=1, gpu_util_pct=92, ram_free_gb=8.0, vram_used_mb=2800), lambda p: p == SELF_SHED),
-        ("thermal_85c_ai_shed", make_vec(ai_running=1, gpu_temp_c=85, ram_free_gb=8.0, vram_used_mb=2500), lambda p: p == SELF_SHED),
-        ("ai_idle_30m_rule", make_vec(ai_running=1, ai_idle_mins=30, ram_free_gb=7.0, vram_used_mb=2400), lambda p: p == RULE_ACTION),
-        ("ai_on_battery_rule", make_vec(ai_running=1, on_battery=1, ram_free_gb=8.0, vram_used_mb=2400), lambda p: p == RULE_ACTION),
-        ("ram_dual_channel_bg_rule", make_vec(ram_free_gb=6.0, bg_heavy_ram_gb=1.2), lambda p: p == RULE_ACTION),
-        ("wake_ai_headroom_ok", make_vec(unknown_heavy_count=1, ram_free_gb=10.0, vram_used_mb=250, is_fullscreen=0, on_battery=0), lambda p: p == WAKE_AI_CLASSIFY),
-        ("no_wake_ai_low_ram", make_vec(unknown_heavy_count=1, ram_free_gb=3.5, vram_used_mb=250), lambda p: p != WAKE_AI_CLASSIFY),
-        ("no_wake_ai_low_vram", make_vec(unknown_heavy_count=1, ram_free_gb=10.0, vram_used_mb=1500), lambda p: p != WAKE_AI_CLASSIFY),
-        ("no_wake_ai_on_battery", make_vec(unknown_heavy_count=1, ram_free_gb=10.0, vram_used_mb=250, on_battery=1), lambda p: p != WAKE_AI_CLASSIFY),
-        ("no_wake_ai_fullscreen", make_vec(unknown_heavy_count=1, ram_free_gb=10.0, vram_used_mb=250, is_fullscreen=1, fg_app_class=1), lambda p: p == SELF_SHED),
-        ("manual_override_idle", make_vec(manual_override_active=1, unknown_heavy_count=2, ram_free_gb=10.0, vram_used_mb=200), lambda p: p == IDLE_NOOP),
-        ("manual_override_no_wake_ai", make_vec(manual_override_active=1, unknown_heavy_count=1, ram_free_gb=12.0, vram_used_mb=100), lambda p: p != WAKE_AI_CLASSIFY),
+        ("normal_coding_idle", make_vec(fg_app_class=3, ram_free_gb=ram_safe), lambda p: p == IDLE_NOOP),
+        ("fullscreen_game_shed", make_vec(is_fullscreen=1, fg_app_class=1, ram_free_gb=ram_safe, gpu_util_pct=70), lambda p: p == SELF_SHED),
+        ("fullscreen_game_with_ai_shed", make_vec(is_fullscreen=1, fg_app_class=1, ai_running=1, ram_free_gb=ram_safe), lambda p: p == SELF_SHED),
+        ("ram_critical_low_shed", make_vec(ram_free_gb=ram_crit_low, bg_heavy_ram_gb=2.0), lambda p: p == SELF_SHED),
+        ("ram_critical_edge_shed", make_vec(ram_free_gb=ram_crit_edge, vram_used_mb=vram_ok_used), lambda p: p == SELF_SHED),
+        ("gpu_sustained_high_ai_shed", make_vec(ai_running=1, gpu_util_pct=92, ram_free_gb=ram_safe, vram_used_mb=vram_ai_used), lambda p: p == SELF_SHED),
+        ("thermal_85c_ai_shed", make_vec(ai_running=1, gpu_temp_c=85, ram_free_gb=ram_safe, vram_used_mb=vram_ai_used), lambda p: p == SELF_SHED),
+        ("ai_idle_30m_rule", make_vec(ai_running=1, ai_idle_mins=30, ram_free_gb=ram_safe, vram_used_mb=vram_ai_used), lambda p: p == RULE_ACTION),
+        ("ai_on_battery_rule", make_vec(ai_running=1, on_battery=1, ram_free_gb=ram_safe, vram_used_mb=vram_ai_used), lambda p: p == RULE_ACTION),
+        ("ram_pressure_bg_rule", make_vec(ram_free_gb=ram_rule, bg_heavy_ram_gb=1.2), lambda p: p == RULE_ACTION),
+        ("wake_ai_headroom_ok", make_vec(unknown_heavy_count=1, ram_free_gb=ram_safe, vram_used_mb=vram_ok_used, is_fullscreen=0, on_battery=0), lambda p: p == WAKE_AI_CLASSIFY),
+        ("no_wake_ai_low_ram", make_vec(unknown_heavy_count=1, ram_free_gb=ram_low_wake, vram_used_mb=vram_ok_used), lambda p: p != WAKE_AI_CLASSIFY),
+        vram_low_case,
+        ("no_wake_ai_on_battery", make_vec(unknown_heavy_count=1, ram_free_gb=ram_safe, vram_used_mb=vram_ok_used, on_battery=1), lambda p: p != WAKE_AI_CLASSIFY),
+        ("no_wake_ai_fullscreen", make_vec(unknown_heavy_count=1, ram_free_gb=ram_safe, vram_used_mb=vram_ok_used, is_fullscreen=1, fg_app_class=1), lambda p: p == SELF_SHED),
+        ("manual_override_idle", make_vec(manual_override_active=1, unknown_heavy_count=2, ram_free_gb=ram_safe, vram_used_mb=vram_ok_used), lambda p: p == IDLE_NOOP),
+        ("manual_override_no_wake_ai", make_vec(manual_override_active=1, unknown_heavy_count=1, ram_free_gb=ram_safe, vram_used_mb=vram_ok_used), lambda p: p != WAKE_AI_CLASSIFY),
     ]
 
     preds, probs = predict_model(model, [c[1] for c in cases])
@@ -621,7 +765,17 @@ def main() -> int:
     group.add_argument("--cold-start", action="store_true", help="Train cold-start model from 5000 calibrated synthetic samples")
     group.add_argument("--retrain", action="store_true", help="Retrain combining synthetic baseline and data/telemetry.csv")
     parser.add_argument("--pure-python", action="store_true", help="Force pure-Python stdlib backend even if numpy is installed")
+    parser.add_argument("--ram-gb", type=float, default=None, help="Override total RAM in GB (default: auto-detected)")
+    parser.add_argument("--vram-mb", type=float, default=None, help="Override total dGPU VRAM in MB (default: auto-detected)")
     args = parser.parse_args()
+
+    auto_ram, auto_vram = detect_host_hardware()
+    ram_gb = auto_ram if args.ram_gb is None else float(args.ram_gb)
+    vram_mb = auto_vram if args.vram_mb is None else float(args.vram_mb)
+    configure_hardware(ram_gb, vram_mb)
+    print(f"Calibrating Tiny-ML Gatekeeper for hardware: RAM={RAM_TOTAL_GB:.2f} GB, VRAM={VRAM_TOTAL_MB:.1f} MB "
+          f"(crit_free={RAM_CRIT_FREE_GB:.2f} GB, warn_free={RAM_WARN_FREE_GB:.2f} GB, "
+          f"wake_ram={WAKE_RAM_FREE_GB:.2f} GB, wake_vram={WAKE_VRAM_FREE_MB:.1f} MB)")
 
     use_numpy = HAS_NUMPY and not args.pure_python
     backend_name = "numpy" if use_numpy else "pure-python"

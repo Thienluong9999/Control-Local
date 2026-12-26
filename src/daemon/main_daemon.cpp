@@ -279,11 +279,26 @@ struct DaemonApp {
                 std::lock_guard<std::mutex> lk(state_mtx);
                 bg_group_paused = !paused_now;
             }
+            push_hud_state_now();
         };
         tcb.on_open_ui = [this]() { launch_ui(""); };
         tcb.on_open_approvals = [this]() { launch_ui("--tab=approvals"); };
-        tcb.on_start_game_mode = [this]() { set_mode(OperatingMode::Gaming); };
-        tcb.on_start_ai_mode = [this]() { set_mode(OperatingMode::AiCoding); };
+        tcb.on_start_game_mode = [this]() {
+            OperatingMode cur = OperatingMode::Auto;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                cur = active_mode;
+            }
+            set_mode(cur == OperatingMode::Gaming ? OperatingMode::Auto : OperatingMode::Gaming);
+        };
+        tcb.on_start_ai_mode = [this]() {
+            OperatingMode cur = OperatingMode::Auto;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                cur = active_mode;
+            }
+            set_mode(cur == OperatingMode::AiCoding ? OperatingMode::Auto : OperatingMode::AiCoding);
+        };
         tcb.on_quit = [this]() { tray.request_quit(); };
         tray.init(GetModuleHandleW(nullptr), std::move(tcb));
 
@@ -357,6 +372,26 @@ struct DaemonApp {
         return safety->submit(req, registry, mode, fg_pid, fg_exe);
     }
 
+    void push_hud_state_now() {
+        HudState hs;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx);
+            hs.telemetry = telemetry;
+            hs.mode = active_mode;
+            hs.self_shed = self_shed_active;
+            hs.bg_paused = bg_group_paused;
+            hs.auto_hide_fullscreen = cfg.rules.hud_auto_hide_fullscreen;
+            hs.ram_warn_gb = cfg.rules.ram_warn_gb;
+            hs.ram_critical_gb = cfg.rules.ram_critical_gb;
+            hs.thermal_warn_c = cfg.rules.thermal_warn_c;
+            hs.ram_is_flex_dual = cfg.rules.ram_is_flex_dual;
+            hs.ram_dual_channel_limit_gb = cfg.rules.ram_dual_channel_limit_gb;
+        }
+        hs.pending_count = safety ? safety->list_pending().size() : 0;
+        hs.hud_visible = tray.is_hud_visible();
+        tray.update_state(hs);
+    }
+
     void set_mode(OperatingMode m) {
         TelemetrySnapshot snap;
         {
@@ -364,6 +399,7 @@ struct DaemonApp {
             active_mode = m;
             snap = telemetry;
         }
+        push_hud_state_now();
         // Log Gold Label (5.0x) on user mode switch
         auto feats = TinyGatekeeper::extract_features(snap, m);
         MlClass label = (m == OperatingMode::Gaming) ? MlClass::SelfShed
@@ -394,6 +430,7 @@ struct DaemonApp {
                 submit_action({"bg_apps", "restore_bg_group", "", nlohmann::json::object(), "user", "Auto mode restore"});
             }
         }
+        push_hud_state_now();
     }
 
     void spawn_bg_job(std::function<void()> fn) {
@@ -549,11 +586,17 @@ struct DaemonApp {
             ActionResult res = submit_action(req);
             if (res.ok && req.controller == "bg_apps") {
                 if (req.action == "pause_bg_group") {
-                    std::lock_guard<std::mutex> lk(state_mtx);
-                    bg_group_paused = true;
+                    {
+                        std::lock_guard<std::mutex> lk(state_mtx);
+                        bg_group_paused = true;
+                    }
+                    push_hud_state_now();
                 } else if (req.action == "restore_bg_group") {
-                    std::lock_guard<std::mutex> lk(state_mtx);
-                    bg_group_paused = false;
+                    {
+                        std::lock_guard<std::mutex> lk(state_mtx);
+                        bg_group_paused = false;
+                    }
+                    push_hud_state_now();
                 }
             }
             return ok_resp(res);
@@ -649,13 +692,45 @@ struct DaemonApp {
 
         if (cmd == "update_rules") {
             RulesConfig rules = payload.get<RulesConfig>();
+            rules.auto_calibrated = true;
             save_rules_config(cfg.root, rules);
             {
                 std::lock_guard<std::mutex> lk(state_mtx);
                 cfg.rules = rules;
             }
             safety->update_timeout_sec(rules.proposal_timeout_sec);
+            push_hud_state_now();
             return ok_resp({{"rules", rules}});
+        }
+
+        if (cmd == "calibrate_rules") {
+            RulesConfig base;
+            double ram_total = 0.0;
+            double vram_total = 0.0;
+            int64_t ts_ms = 0;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                base = cfg.rules;
+                ram_total = telemetry.ram_total_gb;
+                vram_total = telemetry.rtx_vram_total_mb;
+                ts_ms = telemetry.timestamp_ms;
+            }
+            if (ts_ms == 0) {
+                MEMORYSTATUSEX ms{};
+                ms.dwLength = sizeof(ms);
+                if (GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys > 0) {
+                    ram_total = static_cast<double>(ms.ullTotalPhys) / (1024.0 * 1024.0 * 1024.0);
+                }
+            }
+            RulesConfig updated = calibrate_rules_for_hardware(base, ram_total, vram_total);
+            save_rules_config(cfg.root, updated);
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                cfg.rules = updated;
+            }
+            safety->update_timeout_sec(updated.proposal_timeout_sec);
+            push_hud_state_now();
+            return ok_resp({{"rules", updated}});
         }
 
         if (cmd == "query_extras") {
@@ -804,7 +879,26 @@ struct DaemonApp {
 
             TelemetrySnapshot snap;
             nvml.poll(snap, pid_vram);
-            wt.poll_system(snap, rules.ram_warn_gb);
+            double dual_ref = (rules.ram_is_flex_dual && rules.ram_dual_channel_limit_gb > 1.0)
+                                  ? rules.ram_dual_channel_limit_gb
+                                  : rules.ram_warn_gb;
+            wt.poll_system(snap, dual_ref);
+
+            // First-run hardware auto-calibration once real RAM/VRAM are sampled
+            if (!rules.auto_calibrated && snap.ram_total_gb > 1.0) {
+                RulesConfig calibrated = calibrate_rules_for_hardware(rules, snap.ram_total_gb, snap.rtx_vram_total_mb);
+                save_rules_config(cfg.root, calibrated);
+                {
+                    std::lock_guard<std::mutex> lk(state_mtx);
+                    cfg.rules = calibrated;
+                }
+                rules = calibrated;
+                double cal_ref = (rules.ram_is_flex_dual && rules.ram_dual_channel_limit_gb > 1.0)
+                                     ? rules.ram_dual_channel_limit_gb
+                                     : rules.ram_warn_gb;
+                snap.ram_dual_channel_ok = (snap.ram_used_gb <= cal_ref);
+                safety->update_timeout_sec(rules.proposal_timeout_sec);
+            }
 
             std::string active_ai_model;
             snap.ai_running = is_local_ai_running(&active_ai_model);
@@ -880,7 +974,7 @@ struct DaemonApp {
             // Thermal alert fires independently of SELF_SHED (rate-limited every 30s)
             if (mode != OperatingMode::ManualPause && thermal_sustained && (now - last_thermal_alert_ms) >= 30000) {
                 last_thermal_alert_ms = now;
-                submit_action({"thermal", "thermal_protect", "", nlohmann::json::object(), "rule", "RTX thermal threshold sustained"});
+                submit_action({"thermal", "thermal_protect", "", nlohmann::json::object(), "rule", "dGPU thermal threshold sustained"});
             }
 
             bool thermal_only_no_stop = (snap.nvml_available && snap.ai_running &&
@@ -985,6 +1079,11 @@ struct DaemonApp {
             hs.bg_paused = snap.bg_group_paused;
             hs.hud_visible = tray.is_hud_visible();
             hs.auto_hide_fullscreen = rules.hud_auto_hide_fullscreen;
+            hs.ram_warn_gb = rules.ram_warn_gb;
+            hs.ram_critical_gb = rules.ram_critical_gb;
+            hs.thermal_warn_c = rules.thermal_warn_c;
+            hs.ram_is_flex_dual = rules.ram_is_flex_dual;
+            hs.ram_dual_channel_limit_gb = rules.ram_dual_channel_limit_gb;
             tray.update_state(hs);
 
             if (last_self_trim_ms == 0 || (now - last_self_trim_ms) >= 20000) {

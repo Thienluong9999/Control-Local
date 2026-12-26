@@ -23,7 +23,8 @@ Control Local/
 │   ├── tool_grammar.gbnf            # GBNF schema for process/action proposals
 │   ├── storage_grammar.gbnf         # GBNF schema for storage advice
 │   ├── gatekeeper_model.json        # Embedded 16-feature Tiny-ML GBDT model
-│   ├── rules.json                   # Runtime thresholds & polling intervals
+│   ├── rules.json                   # Default runtime thresholds & polling template
+│   ├── rules.local.json             # Gitignored first-run calibrated overrides (user machine only)
 │   └── safety_allowlist.json        # Allowlisted services & Anti-Cheat deny-list
 ├── scripts/
 │   ├── build.ps1                    # CMake + MSVC Release/Debug builder (static /MT CRT)
@@ -35,10 +36,10 @@ Control Local/
 │   ├── controllers/                 # 8 IHwController implementations + registry
 │   ├── daemon/                      # Telemetry, Tiny-ML, SafetyGuard, AiBridge, StorageScanner, Tray/HUD
 │   ├── elevated/                    # cl_elevated.exe (strictly allowlisted, read-only storage)
-│   └── ui/                          # DX11 + Dear ImGui dashboard & panels (7 tabs)
+│   └── ui/                          # DX11 + Dear ImGui dashboard & panels (4 main tabs + Settings/Logs)
 ├── tests/                           # C++ unit & regression tests (CTest)
 └── tools/
-    └── train_gatekeeper.py          # Offline GBDT trainer (cold-start & telemetry retrain)
+    └── train_gatekeeper.py          # Hardware-adaptive offline GBDT trainer (--ram-gb, --vram-mb)
 ```
 
 ---
@@ -60,7 +61,15 @@ Control Local/
 4. Respect lock acquisition order (see Section 4) and avoid blocking the IPC accept thread on long-running work (dispatch to a worker thread and poll status).
 5. Add a round-trip test in `tests/test_ipc_config.cpp` or a dedicated test file.
 
-### C. Adding a New UI Tab / Panel
+### C. Adding / Organizing UI Tabs & Panels
+Current Dashboard panels (auto-globbed from `src/ui/panels/*.cpp`):
+- `render_panel_monitor` (`Tổng quan`)
+- `render_panel_apps` (`Ứng dụng`: unified `Đang chạy` + `render_startup_subtab` for `Khởi động`)
+- `render_panel_hardware_ai` (`GPU & Local AI`)
+- `render_panel_storage` (`Dọn rác & File`)
+- `render_panel_settings` (`Cài đặt & Nhật ký`: `Cài đặt` + `render_approvals_subtab` for `Duyệt AI & Nhật ký`)
+
+To add a new panel:
 1. Create `src/ui/panels/panel_<name>.cpp` following the pattern in `src/ui/ui_state.hpp` (CMake auto-globs `src/ui/panels/*.cpp`).
 2. Add the sidebar entry and tab dispatch in `src/ui/main_ui.cpp` (plus optional `--tab=<name>` CLI support).
 3. Use `ImGuiListClipper` for any table or list that can exceed ~50 rows.
@@ -70,7 +79,11 @@ Control Local/
 1. Update `TinyGatekeeper::extract_features()` in `src/daemon/tiny_ml.cpp` and `csv_header()` if changing feature count.
 2. Mirror the exact feature ordering and normalization in `tools/train_gatekeeper.py`.
 3. Update `tests/test_tiny_ml.cpp` to cover boundary inputs and verify inference latency stays sub-millisecond.
-4. Re-run `python tools/train_gatekeeper.py --cold-start` (or retrain from rotated telemetry CSVs) and verify `ctest`.
+4. Re-run the hardware-adaptive trainer (auto-detects host RAM/VRAM by default, or pass explicit overrides for target profiles) and verify `ctest`:
+   ```powershell
+   python tools/train_gatekeeper.py --cold-start
+   python tools/train_gatekeeper.py --cold-start --ram-gb 16 --vram-mb 8192 --pure-python
+   ```
 
 ### E. Adding an Allowlisted `cl_elevated.exe` Command
 1. Add a strictly scoped command handler in `src/elevated/main_elevated.cpp` (both `--from-task` JSON dispatch and optional CLI flag for testing).
@@ -88,6 +101,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\build.ps1" -Config 
 
 # Run full CTest suite (6/6 tests)
 ctest --test-dir "build" --output-on-failure
+
+# Package standalone portable Release .zip (static /MT CRT — no VC++ Redistributable required)
+# Automatically excludes local overrides (config/rules.local.json, config/ai_profiles.local.json), logs, and runtime data.
+powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\package_release.ps1"
 
 # Check daemon RAM footprint (target: < 15 MB idle, 0 MiB dGPU VRAM)
 Get-Process cl_daemon -ErrorAction SilentlyContinue | Select-Object Name, @{N='RAM_MB';E={[math]::Round($_.WorkingSet64/1MB,1)}}
@@ -112,5 +129,5 @@ nvidia-smi --query-gpu=memory.used,memory.free,utilization.gpu --format=csv
    - `cl_elevated.exe` MUST contain zero file-deletion APIs.
    - `storage/delete_paths` MUST reject any `origin != "user"` and validate every canonical path via `SafetyGuard::is_path_safe_to_delete()`.
    - Permanent deletion MUST require both `permanent: true` and `confirm_permanent: true`.
-4. **Public Repository Hygiene:** Never commit personal paths, local model locations (`config/ai_profiles.local.json`), logs (`logs/`), runtime state (`data/`), or machine-specific hardware/app names.
+4. **Public Repository Hygiene:** Never commit personal paths, local overrides (`config/rules.local.json`, `config/ai_profiles.local.json`), logs (`logs/`), runtime state (`data/`), or machine-specific hardware/app names.
 5. **Compiler Discipline:** Build with `/W4 /permissive- /utf-8` on MSVC C++20 and keep warnings at zero.

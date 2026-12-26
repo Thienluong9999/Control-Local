@@ -15,6 +15,7 @@ out/
 data/
 logs/
 config/ai_profiles.local.json
+config/rules.local.json
 config/gatekeeper_model.prev.json
 
 # IDE / OS

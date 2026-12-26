@@ -59,6 +59,17 @@ inline std::string to_string(OperatingMode m) {
     return "auto";
 }
 
+inline const char* mode_display_name(OperatingMode m) {
+    switch (m) {
+        case OperatingMode::Auto: return "Auto";
+        case OperatingMode::Gaming: return "Gaming";
+        case OperatingMode::AiCoding: return "AI Work";
+        case OperatingMode::Eco: return "Eco";
+        case OperatingMode::ManualPause: return "Manual";
+    }
+    return "Auto";
+}
+
 inline OperatingMode operating_mode_from_string(std::string_view s) {
     if (s == "gaming") return OperatingMode::Gaming;
     if (s == "ai_coding") return OperatingMode::AiCoding;
@@ -333,6 +344,9 @@ struct GpuPrefEntry {
 };
 
 struct RulesConfig {
+    bool auto_calibrated = false;
+    bool ram_is_flex_dual = false;
+    double ram_dual_channel_limit_gb = 0.0;
     double ram_warn_gb = 15.5;
     double ram_critical_gb = 20.5;
     double self_shed_ram_free_gb = 2.5;
@@ -761,6 +775,9 @@ inline void from_json(const nlohmann::json& j, GpuPrefEntry& g) {
 
 inline void to_json(nlohmann::json& j, const RulesConfig& r) {
     j = nlohmann::json{
+        {"auto_calibrated", r.auto_calibrated},
+        {"ram_is_flex_dual", r.ram_is_flex_dual},
+        {"ram_dual_channel_limit_gb", r.ram_dual_channel_limit_gb},
         {"ram_warn_gb", r.ram_warn_gb},
         {"ram_critical_gb", r.ram_critical_gb},
         {"self_shed_ram_free_gb", r.self_shed_ram_free_gb},
@@ -783,6 +800,9 @@ inline void to_json(nlohmann::json& j, const RulesConfig& r) {
     };
 }
 inline void from_json(const nlohmann::json& j, RulesConfig& r) {
+    json_get_opt(j, "auto_calibrated", r.auto_calibrated);
+    json_get_opt(j, "ram_is_flex_dual", r.ram_is_flex_dual);
+    json_get_opt(j, "ram_dual_channel_limit_gb", r.ram_dual_channel_limit_gb);
     json_get_opt(j, "ram_warn_gb", r.ram_warn_gb);
     json_get_opt(j, "ram_critical_gb", r.ram_critical_gb);
     json_get_opt(j, "self_shed_ram_free_gb", r.self_shed_ram_free_gb);

@@ -1,7 +1,22 @@
 #include "common/config.hpp"
 #include "common/win_utils.hpp"
 
+#include <algorithm>
+#include <cmath>
+
 namespace cl {
+
+namespace {
+
+double round_half(double v) {
+    return std::round(v * 2.0) * 0.5;
+}
+
+double round_100(double v) {
+    return std::round(v / 100.0) * 100.0;
+}
+
+} // namespace
 
 bool SafetyAllowlist::is_service_allowed(std::string_view name) const {
     std::string target = win::to_lower_ascii(name);
@@ -11,9 +26,29 @@ bool SafetyAllowlist::is_service_allowed(std::string_view name) const {
     return false;
 }
 
+RulesConfig calibrate_rules_for_hardware(const RulesConfig& base, double ram_total_gb, double vram_total_mb) {
+    RulesConfig out = base;
+    const double ram = (ram_total_gb > 1.0) ? ram_total_gb : 16.0;
+    const double warn_max = std::max(4.5, ram - 2.0);
+    out.ram_warn_gb = std::clamp(round_half(ram * 0.70), 4.0, warn_max);
+    const double crit_min = out.ram_warn_gb + 1.0;
+    const double crit_max = std::max(crit_min, ram - 0.5);
+    out.ram_critical_gb = std::clamp(round_half(ram * 0.88), crit_min, crit_max);
+    out.self_shed_ram_free_gb = std::clamp(round_half(ram * 0.12), 1.5, 4.0);
+    out.wake_ai_min_ram_free_gb = std::clamp(round_half(ram * 0.22), 3.0, 8.0);
+    out.wake_ai_min_vram_free_mb = (vram_total_mb > 500.0)
+                                       ? std::clamp(round_100(vram_total_mb * 0.65), 1500.0, 4500.0)
+                                       : 0.0;
+    out.auto_calibrated = true;
+    return out;
+}
+
 RulesConfig load_rules_config(const std::filesystem::path& root) {
     RulesConfig cfg;
-    if (auto j = win::read_json_file(root / "config" / "rules.json")) {
+    auto local_path = root / "config" / "rules.local.json";
+    auto base_path = root / "config" / "rules.json";
+    auto path = std::filesystem::exists(local_path) ? local_path : base_path;
+    if (auto j = win::read_json_file(path)) {
         try {
             cfg = j->get<RulesConfig>();
         } catch (...) {}
@@ -22,7 +57,9 @@ RulesConfig load_rules_config(const std::filesystem::path& root) {
 }
 
 bool save_rules_config(const std::filesystem::path& root, const RulesConfig& rules) {
-    return win::write_json_file_atomic(root / "config" / "rules.json", nlohmann::json(rules));
+    RulesConfig out = rules;
+    out.auto_calibrated = true;
+    return win::write_json_file_atomic(root / "config" / "rules.local.json", nlohmann::json(out));
 }
 
 AiProfilesConfig load_ai_profiles_config(const std::filesystem::path& root) {

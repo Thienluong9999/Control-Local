@@ -29,13 +29,55 @@ int main() {
     // 2. Config bundle loads cleanly from project root (zero hardcoded SQL services by default)
     auto root = cl::win::project_root();
     auto cfg = cl::load_config_bundle(root);
-    CL_CHECK(cfg.rules.ram_warn_gb == 15.5);
+    auto base_rules_json = cl::win::read_json_file(root / "config" / "rules.json");
+    CL_CHECK(base_rules_json.has_value());
+    auto base_rules = base_rules_json->get<cl::RulesConfig>();
+    CL_CHECK(!base_rules.auto_calibrated);
     CL_CHECK(!cfg.allowlist.is_service_allowed("MSSQLSERVER"));
     CL_CHECK(!cfg.allowlist.is_service_allowed("WinDefend"));
     CL_CHECK(!cfg.actions.empty());
     CL_CHECK(!cfg.ai_rules_md.empty());
     CL_CHECK(!cfg.tool_grammar_gbnf.empty());
     CL_CHECK(!cfg.ai_profiles.profiles.empty() || !cfg.ai_profiles.extensions.empty());
+
+    // 2b. Unified mode display names (wire strings unchanged)
+    CL_CHECK(std::string(cl::mode_display_name(cl::OperatingMode::Auto)) == "Auto");
+    CL_CHECK(std::string(cl::mode_display_name(cl::OperatingMode::Gaming)) == "Gaming");
+    CL_CHECK(std::string(cl::mode_display_name(cl::OperatingMode::AiCoding)) == "AI Work");
+    CL_CHECK(std::string(cl::mode_display_name(cl::OperatingMode::Eco)) == "Eco");
+    CL_CHECK(std::string(cl::mode_display_name(cl::OperatingMode::ManualPause)) == "Manual");
+    CL_CHECK(cl::to_string(cl::OperatingMode::AiCoding) == "ai_coding");
+    CL_CHECK(cl::to_string(cl::OperatingMode::ManualPause) == "manual_pause");
+
+    // 2c. Hardware auto-calibration across RAM/VRAM profiles
+    const double ram_profiles[] = {8.0, 16.0, 24.0, 32.0, 64.0};
+    const double vram_profiles[] = {0.0, 4096.0, 8192.0, 12288.0};
+    for (double ram_gb : ram_profiles) {
+        for (double vram_mb : vram_profiles) {
+            auto cal = cl::calibrate_rules_for_hardware(base_rules, ram_gb, vram_mb);
+            CL_CHECK(cal.auto_calibrated);
+            CL_CHECK(cal.ram_warn_gb >= 4.0);
+            CL_CHECK(cal.ram_warn_gb < cal.ram_critical_gb);
+            CL_CHECK(cal.ram_critical_gb < ram_gb);
+            CL_CHECK(cal.self_shed_ram_free_gb >= 1.5 && cal.self_shed_ram_free_gb <= 4.0);
+            CL_CHECK(cal.wake_ai_min_ram_free_gb >= 3.0 && cal.wake_ai_min_ram_free_gb <= 8.0);
+            if (vram_mb <= 500.0) {
+                CL_CHECK(cal.wake_ai_min_vram_free_mb == 0.0);
+            } else {
+                CL_CHECK(cal.wake_ai_min_vram_free_mb >= 1500.0 && cal.wake_ai_min_vram_free_mb <= 4500.0);
+            }
+        }
+    }
+    auto c16 = cl::calibrate_rules_for_hardware(base_rules, 16.0, 4096.0);
+    CL_CHECK(c16.ram_warn_gb == 11.0 && c16.ram_critical_gb == 14.0 && c16.wake_ai_min_vram_free_mb == 2700.0);
+    auto c32 = cl::calibrate_rules_for_hardware(base_rules, 32.0, 12288.0);
+    CL_CHECK(c32.ram_warn_gb == 22.5 && c32.ram_critical_gb == 28.0 && c32.wake_ai_min_vram_free_mb == 4500.0);
+    // Round-trip new RulesConfig fields via JSON
+    nlohmann::json rj = c16;
+    auto c16_rt = rj.get<cl::RulesConfig>();
+    CL_CHECK(c16_rt.auto_calibrated == true);
+    CL_CHECK(c16_rt.ram_is_flex_dual == false);
+    CL_CHECK(c16_rt.ram_dual_channel_limit_gb == 0.0);
 
     // 3. Live Named Pipe IPC round-trip on test pipe name
     const wchar_t* test_pipe = L"\\\\.\\pipe\\ControlLocalIPC_UnitTest";
@@ -52,7 +94,7 @@ int main() {
     server.stop();
 
     // 4. Canonical path normalization
-    CL_CHECK(cl::win::canonical_path("\"D:/Games//Wuthering/Game.EXE\" ") == "d:\\games\\wuthering\\game.exe");
+    CL_CHECK(cl::win::canonical_path("\"D:/Games//SampleGame/Game.EXE\" ") == "d:\\games\\samplegame\\game.exe");
 
     std::cout << "test_ipc_config: PASS\n";
     return 0;

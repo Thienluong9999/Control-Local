@@ -9,6 +9,7 @@
 #include <psapi.h>
 #include <tchar.h>
 
+#include <algorithm>
 #include <chrono>
 #include <string>
 #include <thread>
@@ -26,7 +27,7 @@ namespace {
 
 constexpr wchar_t kMutexName[] = L"Local\\ControlLocalUiSingleton";
 constexpr wchar_t kWndClass[]  = L"ControlLocalMainUiWnd";
-constexpr wchar_t kWndTitle[]  = L"Control Local — Dashboard";
+constexpr wchar_t kWndTitle[]  = L"Control Local — Bảng điều khiển";
 
 ID3D11Device*           g_pd3dDevice = nullptr;
 ID3D11DeviceContext*    g_pd3dDeviceContext = nullptr;
@@ -50,7 +51,7 @@ void cleanup_render_target() {
     }
 }
 
-// Select Intel UHD iGPU (0x8086), fallback to first non-NVIDIA (!= 0x10DE).
+// Select integrated GPU (Intel 0x8086), fallback to first non-NVIDIA adapter (!= 0x10DE).
 IDXGIAdapter1* select_igpu_adapter(IDXGIFactory1* factory) {
     IDXGIAdapter1* fallback = nullptr;
     IDXGIAdapter1* adapter = nullptr;
@@ -173,7 +174,8 @@ void pin_self_to_igpu() {
     }
 }
 
-int parse_initial_tab(LPWSTR cmd_line) {
+int parse_initial_tab(LPWSTR cmd_line, int& out_settings_subtab) {
+    out_settings_subtab = 0;
     if (!cmd_line) return 0;
     std::string s = cl::win::to_lower_ascii(cl::win::wide_to_utf8(cmd_line));
     size_t pos = s.find("--tab=");
@@ -181,12 +183,17 @@ int parse_initial_tab(LPWSTR cmd_line) {
     std::string val = s.substr(pos + 6);
     size_t end = val.find_first_of(" \t\"");
     if (end != std::string::npos) val.resize(end);
-    if (val == "storage" || val == "clean" || val == "search" || val == "6") return 6;
-    if (val == "approvals" || val == "5") return 5;
-    if (val == "rules" || val == "ml" || val == "4") return 4;
-    if (val == "hardware" || val == "ai" || val == "3") return 3;
-    if (val == "background" || val == "bg" || val == "2") return 2;
-    if (val == "processes" || val == "proc" || val == "1") return 1;
+    if (val == "approvals") {
+        out_settings_subtab = 1;
+        return 4;
+    }
+    if (val == "settings" || val == "rules" || val == "ml" || val == "4") {
+        out_settings_subtab = 0;
+        return 4;
+    }
+    if (val == "storage" || val == "clean" || val == "search" || val == "3") return 3;
+    if (val == "hardware" || val == "ai" || val == "2") return 2;
+    if (val == "apps" || val == "processes" || val == "proc" || val == "background" || val == "bg" || val == "1") return 1;
     return 0;
 }
 
@@ -235,56 +242,146 @@ void render_header_bar(cl::ui::UiState& state, const cl::ui::UiSnapshotData& sna
     ImGui::BeginChild("HeaderBar", ImVec2(0.0f, 46.0f), ImGuiChildFlags_Borders,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
-    bool is_manual = (snap.active_mode == cl::OperatingMode::ManualPause);
-    ImGui::PushStyleColor(ImGuiCol_Button,
-                          is_manual ? ImVec4(0.55f, 0.38f, 0.10f, 1.0f) : ImVec4(0.12f, 0.45f, 0.28f, 1.0f));
-    if (ImGui::Button(is_manual ? "MANUAL (Bam de Auto)" : "AUTO (Bam de Manual)", ImVec2(170.0f, 26.0f))) {
-        state.enqueue("set_mode", {{"mode", is_manual ? "auto" : "manual_pause"}}, "set_mode");
-    }
-    ImGui::PopStyleColor();
+    struct ModeButtonDef {
+        cl::OperatingMode mode;
+        const char* wire;
+        ImVec4 active_bg;
+        ImVec4 active_hover;
+        ImVec4 active_border;
+        float width;
+    };
+    static const ModeButtonDef kModes[5] = {
+        {cl::OperatingMode::Auto,        "auto",         ImVec4(0.14f, 0.56f, 0.34f, 1.0f), ImVec4(0.18f, 0.66f, 0.40f, 1.0f), cl::ui::colors::Green,  64.0f},
+        {cl::OperatingMode::Gaming,      "gaming",       ImVec4(0.82f, 0.42f, 0.10f, 1.0f), ImVec4(0.92f, 0.50f, 0.16f, 1.0f), cl::ui::colors::Orange, 76.0f},
+        {cl::OperatingMode::AiCoding,    "ai_coding",    ImVec4(0.48f, 0.28f, 0.78f, 1.0f), ImVec4(0.58f, 0.36f, 0.88f, 1.0f), cl::ui::colors::Purple, 78.0f},
+        {cl::OperatingMode::Eco,         "eco",          ImVec4(0.12f, 0.52f, 0.68f, 1.0f), ImVec4(0.18f, 0.62f, 0.78f, 1.0f), cl::ui::colors::Cyan,   56.0f},
+        {cl::OperatingMode::ManualPause, "manual_pause", ImVec4(0.36f, 0.42f, 0.52f, 1.0f), ImVec4(0.44f, 0.50f, 0.60f, 1.0f), cl::ui::colors::Gray,   74.0f},
+    };
 
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(135.0f);
-    static const char* kModeLabels[] = {"Auto", "Gaming", "AI Coding", "Eco", "Manual Pause"};
-    static const char* kModeValues[] = {"auto", "gaming", "ai_coding", "eco", "manual_pause"};
-    int cur_idx = static_cast<int>(snap.active_mode);
-    if (ImGui::Combo("##ProfileCombo", &cur_idx, kModeLabels, 5)) {
-        state.enqueue("set_mode", {{"mode", kModeValues[cur_idx]}}, "set_mode");
-    }
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(2.0f, 6.0f));
+    for (int i = 0; i < 5; ++i) {
+        if (i > 0) ImGui::SameLine();
+        const auto& mb = kModes[i];
+        bool active = (snap.active_mode == mb.mode);
+        ImVec4 bg = active ? mb.active_bg : ImVec4(0.15f, 0.18f, 0.25f, 1.0f);
+        ImVec4 hov = active ? mb.active_hover : ImVec4(0.22f, 0.27f, 0.36f, 1.0f);
+        ImVec4 txt = active ? ImVec4(1.0f, 1.0f, 1.0f, 1.0f) : cl::ui::colors::TextMuted;
 
-    ImGui::SameLine();
-    if (ImGui::Button("Trim RAM", ImVec2(90.0f, 26.0f))) {
+        ImGui::PushStyleColor(ImGuiCol_Button, bg);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, hov);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, mb.active_bg);
+        ImGui::PushStyleColor(ImGuiCol_Text, txt);
+        ImGui::PushStyleColor(ImGuiCol_Border, active ? mb.active_border : cl::ui::colors::Border);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, active ? 1.5f : 1.0f);
+        if (ImGui::Button(cl::mode_display_name(mb.mode), ImVec2(mb.width, 26.0f))) {
+            state.enqueue("set_mode", {{"mode", mb.wire}}, "set_mode");
+        }
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor(5);
+    }
+    ImGui::PopStyleVar();
+
+    ImGui::SameLine(0.0f, 14.0f);
+    if (ImGui::Button("Trim RAM", ImVec2(88.0f, 26.0f))) {
         state.enqueue_action("memory", "trim_background_apps", "", nlohmann::json::object(), "Header Trim RAM");
     }
 
     ImGui::SameLine();
     ImGui::BeginDisabled(!snap.telemetry.ai_running);
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.58f, 0.20f, 0.22f, 1.0f));
-    if (ImGui::Button("Stop AI", ImVec2(80.0f, 26.0f))) {
+    ImGui::PushStyleColor(ImGuiCol_Button,
+                          snap.telemetry.ai_running ? ImVec4(0.68f, 0.20f, 0.22f, 1.0f) : ImVec4(0.32f, 0.16f, 0.18f, 1.0f));
+    if (ImGui::Button("Stop AI", ImVec2(76.0f, 26.0f))) {
         state.enqueue_action("local_ai", "stop_ai", "", nlohmann::json::object(), "Header Stop AI");
     }
     ImGui::PopStyleColor();
     ImGui::EndDisabled();
 
     ImGui::SameLine();
-    if (ImGui::Button(snap.hud_visible ? "An Mini Bar" : "Mini Bar", ImVec2(96.0f, 26.0f))) {
+    if (ImGui::Button(snap.hud_visible ? "Ẩn Mini Bar" : "Mini Bar", ImVec2(98.0f, 26.0f))) {
         state.enqueue("toggle_hud", nlohmann::json::object(), "toggle_hud");
     }
 
-    float right_x = ImGui::GetWindowWidth() - 185.0f;
-    if (right_x > ImGui::GetCursorPosX()) {
+    float right_x = ImGui::GetWindowWidth() - 180.0f;
+    if (right_x > ImGui::GetCursorPosX() + 12.0f) {
         ImGui::SameLine(right_x);
     } else {
         ImGui::SameLine();
     }
     if (snap.connected) {
-        cl::ui::draw_badge(snap.ml_decision.self_shed_active ? "[ONLINE | SELF_SHED]" : "[DAEMON ONLINE]",
+        cl::ui::draw_badge(snap.ml_decision.self_shed_active ? "[ONLINE | SELF_SHED]" : "[ONLINE]",
                            snap.ml_decision.self_shed_active ? cl::ui::colors::Orange : cl::ui::colors::Green);
     } else {
-        cl::ui::draw_badge("[DAEMON OFFLINE]", cl::ui::colors::Red);
+        cl::ui::draw_badge("[OFFLINE]", cl::ui::colors::Red);
     }
 
     ImGui::EndChild();
+}
+
+void render_pending_approval_banner(cl::ui::UiState& state,
+                                    const cl::ui::UiSnapshotData& snap,
+                                    int& active_tab,
+                                    int& subtab_settings_req) {
+    if (snap.pending_approvals.empty()) return;
+
+    const auto& p = snap.pending_approvals.front();
+    int64_t now = cl::ui::ui_now_ms();
+    int64_t remain_sec = (p.expires_ms > now) ? (p.expires_ms - now) / 1000 : 0;
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.28f, 0.22f, 0.08f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Border, cl::ui::colors::Yellow);
+    ImGui::BeginChild("ApprovalAlertBanner", ImVec2(0.0f, 44.0f), ImGuiChildFlags_Borders,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+
+    ImGui::AlignTextToFramePadding();
+    cl::ui::draw_badge("ĐỀ XUẤT AI:", cl::ui::colors::Yellow);
+    ImGui::SameLine();
+    std::string target_short = cl::ui::short_basename(p.request.target);
+    std::string summary = p.request.controller + "/" + p.request.action +
+                          (target_short.empty() ? "" : (" -> " + target_short));
+    ImGui::Text("%s  [%llds]", summary.c_str(), static_cast<long long>(remain_sec));
+
+    if (!p.reasoning_short.empty()) {
+        ImGui::SameLine();
+        std::string reason = p.reasoning_short;
+        constexpr size_t kMaxBytes = 60;
+        if (reason.size() > kMaxBytes) {
+            size_t cut = kMaxBytes - 3;
+            while (cut > 0 && (static_cast<unsigned char>(reason[cut]) & 0xC0u) == 0x80u) {
+                --cut;
+            }
+            reason = reason.substr(0, cut) + "...";
+        }
+        ImGui::TextDisabled("— %s", reason.c_str());
+    }
+
+    float btn_block_w = 278.0f;
+    float right_x = ImGui::GetWindowWidth() - btn_block_w;
+    if (right_x > ImGui::GetCursorPosX() + 10.0f) {
+        ImGui::SameLine(right_x);
+    } else {
+        ImGui::SameLine();
+    }
+
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.50f, 0.30f, 1.0f));
+    if (ImGui::SmallButton("Duyệt##BannerApprove")) {
+        state.enqueue("approve_proposal", {{"proposal_id", p.proposal_id}}, "approve_proposal");
+    }
+    ImGui::PopStyleColor();
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.60f, 0.20f, 0.20f, 1.0f));
+    if (ImGui::SmallButton("Từ chối##BannerReject")) {
+        state.enqueue("reject_proposal", {{"proposal_id", p.proposal_id}}, "reject_proposal");
+    }
+    ImGui::PopStyleColor();
+    ImGui::SameLine();
+    std::string view_all = "Xem tất cả (" + std::to_string(snap.pending_approvals.size()) + ")";
+    if (ImGui::SmallButton(view_all.c_str())) {
+        active_tab = 4;
+        subtab_settings_req = 1;
+    }
+
+    ImGui::EndChild();
+    ImGui::PopStyleColor(2);
 }
 
 void render_sidebar(int& active_tab, size_t pending_count) {
@@ -292,38 +389,44 @@ void render_sidebar(int& active_tab, size_t pending_count) {
     ImGui::PushStyleColor(ImGuiCol_Text, cl::ui::colors::Cyan);
     ImGui::TextUnformatted("  CONTROL LOCAL");
     ImGui::PopStyleColor();
-    ImGui::TextDisabled("  iGPU | User-mode");
+    ImGui::TextDisabled("  v1.1 | User-mode");
     ImGui::Separator();
     ImGui::Spacing();
 
-    const char* labels[7] = {
-        "1. Tong quan",
-        "2. Tien trinh",
-        "3. App Chay nen",
-        "4. Phan cung & AI",
-        "5. Rules & ML",
-        nullptr,
-        "7. Don rac & Tim File"
+    static const char* kMainLabels[4] = {
+        "1. Tổng quan",
+        "2. Ứng dụng",
+        "3. GPU & Local AI",
+        "4. Dọn rác & File"
     };
 
-    for (int i = 0; i < 7; ++i) {
-        bool selected = (active_tab == i);
-        std::string text;
-        if (i != 5) {
-            text = labels[i];
-        } else {
-            text = "6. Duyet AI [" + std::to_string(pending_count) + "]";
-        }
-        bool highlight = (i == 5 && pending_count > 0 && !selected);
-        if (highlight) {
-            ImGui::PushStyleColor(ImGuiCol_Text, cl::ui::colors::Yellow);
-        }
-        if (ImGui::Selectable(text.c_str(), selected, 0, ImVec2(0.0f, 34.0f))) {
+    for (int i = 0; i < 4; ++i) {
+        if (ImGui::Selectable(kMainLabels[i], active_tab == i, 0, ImVec2(0.0f, 36.0f))) {
             active_tab = i;
         }
-        if (highlight) {
-            ImGui::PopStyleColor();
-        }
+    }
+
+    // Push Settings & Audit Log item to the bottom of the sidebar
+    float target_y = ImGui::GetWindowHeight() - 56.0f;
+    if (target_y > ImGui::GetCursorPosY() + 12.0f) {
+        ImGui::SetCursorPosY(target_y);
+    }
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    bool settings_selected = (active_tab == 4);
+    std::string settings_label = pending_count > 0
+        ? ("Cài đặt & Nhật ký [" + std::to_string(pending_count) + "]###SidebarSettings")
+        : std::string("Cài đặt & Nhật ký###SidebarSettings");
+    bool highlight = (pending_count > 0 && !settings_selected);
+    if (highlight) {
+        ImGui::PushStyleColor(ImGuiCol_Text, cl::ui::colors::Yellow);
+    }
+    if (ImGui::Selectable(settings_label.c_str(), settings_selected, 0, ImVec2(0.0f, 34.0f))) {
+        active_tab = 4;
+    }
+    if (highlight) {
+        ImGui::PopStyleColor();
     }
 
     ImGui::EndChild();
@@ -336,9 +439,9 @@ void render_status_bar(cl::ui::UiState& state, const cl::ui::UiSnapshotData& sna
     if (!toast.text.empty() && cl::ui::ui_now_ms() < toast.expire_ms) {
         cl::ui::draw_badge(toast.text.c_str(), toast.ok ? cl::ui::colors::Green : cl::ui::colors::Red);
     } else if (!snap.connected) {
-        cl::ui::draw_badge("Dang thu ket noi lai \\\\.\\pipe\\ControlLocalIPC ...", cl::ui::colors::Red);
+        cl::ui::draw_badge("Đang thử kết nối lại \\\\.\\pipe\\ControlLocalIPC ...", cl::ui::colors::Red);
     } else {
-        ImGui::TextDisabled("RAM: %.2f / %.2f GB | RTX: %.0f C %.0f / %.0f MB | ML: %s (%.2f ms)",
+        ImGui::TextDisabled("RAM: %.2f / %.2f GB | dGPU: %.0f°C %.0f / %.0f MB | ML: %s (%.2f ms)",
                             snap.telemetry.ram_used_gb, snap.telemetry.ram_total_gb,
                             snap.telemetry.rtx_temp_c, snap.telemetry.rtx_vram_used_mb,
                             snap.telemetry.rtx_vram_total_mb,
@@ -365,7 +468,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
         return 0;
     }
 
-    int active_tab = parse_initial_tab(lpCmdLine);
+    int subtab_settings_req = -1;
+    int initial_settings_subtab = 0;
+    int active_tab = parse_initial_tab(lpCmdLine, initial_settings_subtab);
+    if (active_tab == 4 && initial_settings_subtab != 0) {
+        subtab_settings_req = initial_settings_subtab;
+    }
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -467,25 +575,25 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
             ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.32f, 0.12f, 0.12f, 1.0f));
             ImGui::BeginChild("OfflineBanner", ImVec2(0.0f, 34.0f), ImGuiChildFlags_Borders,
                               ImGuiWindowFlags_NoScrollbar);
-            cl::ui::draw_badge("Chua ket noi duoc cl_daemon.exe. Hay dam bao daemon dang chay.",
+            cl::ui::draw_badge("Chưa kết nối được cl_daemon.exe. Hãy đảm bảo daemon đang chạy.",
                                ImVec4(1.0f, 0.85f, 0.85f, 1.0f));
             ImGui::EndChild();
             ImGui::PopStyleColor();
+        } else {
+            render_pending_approval_banner(ui_state, snap, active_tab, subtab_settings_req);
         }
 
         render_sidebar(active_tab, snap.pending_approvals.size());
         ImGui::SameLine();
 
-        ui_state.set_storage_tab_active(active_tab == 6);
+        ui_state.set_storage_tab_active(active_tab == 3);
         ImGui::BeginChild("MainContent", ImVec2(0.0f, -30.0f), ImGuiChildFlags_Borders);
         switch (active_tab) {
             case 0: cl::ui::render_panel_monitor(ui_state, snap); break;
-            case 1: cl::ui::render_panel_processes(ui_state, snap); break;
-            case 2: cl::ui::render_panel_background(ui_state, snap); break;
-            case 3: cl::ui::render_panel_hardware_ai(ui_state, snap); break;
-            case 4: cl::ui::render_panel_rules_ml(ui_state, snap); break;
-            case 5: cl::ui::render_panel_approvals(ui_state, snap); break;
-            case 6: cl::ui::render_panel_storage(ui_state, snap); break;
+            case 1: cl::ui::render_panel_apps(ui_state, snap); break;
+            case 2: cl::ui::render_panel_hardware_ai(ui_state, snap); break;
+            case 3: cl::ui::render_panel_storage(ui_state, snap); break;
+            case 4: cl::ui::render_panel_settings(ui_state, snap, subtab_settings_req); break;
             default: cl::ui::render_panel_monitor(ui_state, snap); break;
         }
         ImGui::EndChild();

@@ -78,6 +78,7 @@ struct UiSnapshotData {
     std::vector<AppProfile> app_profiles;
     std::vector<AuditEntry> audit_recent;
     RulesConfig rules;
+    uint64_t rules_sync_version = 0;
     bool hud_visible = false;
     bool elevated_task_installed = false;
 
@@ -117,33 +118,28 @@ inline int64_t ui_now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
 }
 
-inline ImVec4 ram_color(double used_gb) {
-    if (used_gb < 15.0) return colors::Green;
-    if (used_gb <= 20.0) return colors::Yellow;
+inline ImVec4 ram_color(double used_gb, const RulesConfig& rules) {
+    double warn = rules.ram_warn_gb > 0.5 ? rules.ram_warn_gb : 15.0;
+    double crit = rules.ram_critical_gb > warn ? rules.ram_critical_gb : (warn + 3.0);
+    if (used_gb < warn) return colors::Green;
+    if (used_gb < crit) return colors::Yellow;
     return colors::Red;
 }
 
 inline const char* gpu_pref_label(int pref) {
     if (pref == 1) return "iGPU";
     if (pref == 2) return "dGPU";
-    return "Mac dinh";
+    return "Mặc định";
 }
 
 inline const char* mode_label_vi(OperatingMode m) {
-    switch (m) {
-        case OperatingMode::Auto: return "Auto";
-        case OperatingMode::Gaming: return "Gaming";
-        case OperatingMode::AiCoding: return "AI Coding";
-        case OperatingMode::Eco: return "Eco";
-        case OperatingMode::ManualPause: return "Manual Pause";
-    }
-    return "Auto";
+    return cl::mode_display_name(m);
 }
 
 inline const char* bg_policy_label_vi(const std::string& p) {
     if (p == "eco_trim") return "EcoQoS + Trim";
-    if (p == "pause_on_heavy") return "Tam dong khi Gaming/AI";
-    return "Giu luon (Pin)";
+    if (p == "pause_on_heavy") return "Tạm đóng khi Gaming/AI";
+    return "Giữ luôn (Pin)";
 }
 
 inline std::string format_time_hhmmss(int64_t epoch_ms) {
@@ -306,7 +302,7 @@ private:
                 data_.elevated_task_installed = it->get<bool>();
             }
         } catch (const std::exception& e) {
-            push_toast(std::string("Loi parse snapshot: ") + e.what(), false);
+            push_toast(std::string("Lỗi parse snapshot: ") + e.what(), false);
         }
     }
 
@@ -326,7 +322,7 @@ private:
                 it->get_to(data_.ai_profiles);
             }
         } catch (const std::exception& e) {
-            push_toast(std::string("Loi parse extras: ") + e.what(), false);
+            push_toast(std::string("Lỗi parse extras: ") + e.what(), false);
         }
     }
 
@@ -334,7 +330,7 @@ private:
         try {
             bool ipc_ok = resp.value("ok", false);
             if (!ipc_ok) {
-                std::string err = resp.value("error", "Loi IPC");
+                std::string err = resp.value("error", "Lỗi IPC");
                 push_toast(c.label + ": " + err, false);
                 return;
             }
@@ -351,46 +347,47 @@ private:
                             game_scan_.selected.assign(game_scan_.results.size(), 1u);
                             game_scan_.last_dir = c.payload.value("target", "");
                             game_scan_.open = true;
-                            toast_.text = "Tim thay " + std::to_string(game_scan_.results.size()) + " file .exe";
+                            toast_.text = "Tìm thấy " + std::to_string(game_scan_.results.size()) + " file .exe";
                             toast_.ok = true;
                             toast_.expire_ms = ui_now_ms() + 4000;
                             return;
                         }
                     } catch (...) {}
                 }
-                std::string msg = res.message.empty() ? (res.ok ? "Thanh cong" : "That bai") : res.message;
+                std::string msg = res.message.empty() ? (res.ok ? "Thành công" : "Thất bại") : res.message;
                 push_toast(msg, res.ok);
                 refresh_extras_now_.store(true);
                 return;
             }
 
             if (c.cmd == "set_mode") {
-                push_toast("Da chuyen che do: " + c.payload.value("mode", "auto"), true);
+                OperatingMode m = operating_mode_from_string(c.payload.value("mode", "auto"));
+                push_toast(std::string("Đã chuyển chế độ: ") + cl::mode_display_name(m), true);
                 return;
             }
             if (c.cmd == "approve_proposal") {
                 ActionResult res = data.get<ActionResult>();
-                push_toast(res.message.empty() ? "Da duyet de xuat" : res.message, res.ok);
+                push_toast(res.message.empty() ? "Đã duyệt đề xuất" : res.message, res.ok);
                 refresh_extras_now_.store(true);
                 return;
             }
             if (c.cmd == "reject_proposal") {
-                push_toast("Da tu choi de xuat", data.value("ok", false));
+                push_toast("Đã từ chối đề xuất", data.value("ok", false));
                 return;
             }
             if (c.cmd == "rollback_action") {
                 ActionResult res = data.get<ActionResult>();
-                push_toast(res.message.empty() ? "Da rollback" : res.message, res.ok);
+                push_toast(res.message.empty() ? "Đã hoàn tác (rollback)" : res.message, res.ok);
                 refresh_extras_now_.store(true);
                 return;
             }
             if (c.cmd == "pin_app") {
-                push_toast("Da ghim (User Pin) ung dung", true);
+                push_toast("Đã ghim (User Pin) ứng dụng", true);
                 refresh_extras_now_.store(true);
                 return;
             }
             if (c.cmd == "unpin_app") {
-                push_toast("Da bo ghim ung dung", data.value("ok", false));
+                push_toast("Đã bỏ ghim ứng dụng", data.value("ok", false));
                 refresh_extras_now_.store(true);
                 return;
             }
@@ -400,34 +397,48 @@ private:
                     std::lock_guard<std::mutex> lk(data_mtx_);
                     data_.hud_visible = vis;
                 }
-                push_toast(vis ? "Da hien Mini Hardware Bar" : "Da an Mini Hardware Bar", true);
+                push_toast(vis ? "Đã hiện Mini Hardware Bar" : "Đã ẩn Mini Hardware Bar", true);
                 return;
             }
             if (c.cmd == "retrain_ml" || c.cmd == "trigger_ai_classify") {
-                push_toast(data.value("message", "Da gui lenh"), data.value("started", true));
+                push_toast(data.value("message", "Đã gửi lệnh"), data.value("started", true));
+                return;
+            }
+            if (c.cmd == "calibrate_rules") {
+                if (auto it = data.find("rules"); it != data.end() && it->is_object()) {
+                    std::lock_guard<std::mutex> lk(data_mtx_);
+                    it->get_to(data_.rules);
+                    ++data_.rules_sync_version;
+                }
+                push_toast("Đã tự cân chỉnh ngưỡng theo cấu hình máy", true);
                 return;
             }
             if (c.cmd == "update_rules") {
-                push_toast("Da luu cau hinh Rules", true);
+                if (auto it = data.find("rules"); it != data.end() && it->is_object()) {
+                    std::lock_guard<std::mutex> lk(data_mtx_);
+                    it->get_to(data_.rules);
+                    ++data_.rules_sync_version;
+                }
+                push_toast("Đã lưu cài đặt", true);
                 return;
             }
             if (c.cmd == "save_ai_profiles") {
-                push_toast("Da luu cau hinh Local AI & Extensions", true);
+                push_toast("Đã lưu cấu hình Local AI & Extensions", true);
                 refresh_extras_now_.store(true);
                 return;
             }
             if (c.cmd == "storage_scan_start" || c.cmd == "storage_search" || c.cmd == "storage_ai_analyze") {
-                push_toast(data.value("message", "Da gui yeu cau quet"), data.value("started", true));
+                push_toast(data.value("message", "Đã gửi yêu cầu quét"), data.value("started", true));
                 refresh_storage_now_.store(true);
                 return;
             }
             if (c.cmd == "storage_scan_cancel") {
-                push_toast("Da huy tac vu quet/tim kiem", true);
+                push_toast("Đã hủy tác vụ quét/tìm kiếm", true);
                 refresh_storage_now_.store(true);
                 return;
             }
         } catch (const std::exception& e) {
-            push_toast(std::string("Loi phan hoi ") + c.label + ": " + e.what(), false);
+            push_toast(std::string("Lỗi phản hồi ") + c.label + ": " + e.what(), false);
         }
     }
 
@@ -464,7 +475,7 @@ private:
                 } else {
                     std::lock_guard<std::mutex> lk(data_mtx_);
                     data_.connected = false;
-                    data_.last_error = resp.value("error", "Mat ket noi voi cl_daemon.exe");
+                    data_.last_error = resp.value("error", "Mất kết nối với cl_daemon.exe");
                     next_snap_ms = ui_now_ms() + 1500;
                 }
             }
@@ -523,11 +534,11 @@ private:
 
 // Panel render functions
 void render_panel_monitor(UiState& state, const UiSnapshotData& snap);
-void render_panel_processes(UiState& state, const UiSnapshotData& snap);
-void render_panel_background(UiState& state, const UiSnapshotData& snap);
+void render_panel_apps(UiState& state, const UiSnapshotData& snap);
+void render_startup_subtab(UiState& state, const UiSnapshotData& snap);
 void render_panel_hardware_ai(UiState& state, const UiSnapshotData& snap);
-void render_panel_rules_ml(UiState& state, const UiSnapshotData& snap);
-void render_panel_approvals(UiState& state, const UiSnapshotData& snap);
 void render_panel_storage(UiState& state, const UiSnapshotData& snap);
+void render_panel_settings(UiState& state, const UiSnapshotData& snap, int& subtab_req);
+void render_approvals_subtab(UiState& state, const UiSnapshotData& snap);
 
 } // namespace cl::ui

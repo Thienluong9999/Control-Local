@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "v1.0.0",
+    [string]$Version = "v1.1.0",
     [switch]$IncludeLocalConfig,
     [string]$OutDir = ""
 )
@@ -32,11 +32,11 @@ foreach ($exe in @("cl_daemon.exe", "cl_ui.exe", "cl_elevated.exe")) {
     Copy-Item (Join-Path $BuildDir $exe) (Join-Path $StageDir $exe) -Force
 }
 
-# Configs (public release MUST exclude ai_profiles.local.json and .prev backups)
+# Configs (public release MUST exclude local overrides and .prev backups)
 $CfgDst = Join-Path $StageDir "config"
 New-Item -ItemType Directory -Force -Path $CfgDst | Out-Null
 Get-ChildItem (Join-Path $Root "config") -File | Where-Object {
-    if (-not $IncludeLocalConfig -and $_.Name -eq "ai_profiles.local.json") { return $false }
+    if (-not $IncludeLocalConfig -and $_.Name -in @("ai_profiles.local.json", "rules.local.json")) { return $false }
     if ($_.Name -like "*.prev*") { return $false }
     if ($_.Name -like "*.tmp") { return $false }
     return $true

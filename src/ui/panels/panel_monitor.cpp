@@ -56,7 +56,7 @@ void draw_simple_plot(const char* label,
 
 void render_panel_monitor(UiState& state, const UiSnapshotData& snap) {
     const auto& t = snap.telemetry;
-    const auto& ml = snap.ml_decision;
+    const auto& rules = snap.rules;
 
     std::array<float, kHistoryCap> cpu_arr{};
     std::array<float, kHistoryCap> ram_arr{};
@@ -76,7 +76,7 @@ void render_panel_monitor(UiState& state, const UiSnapshotData& snap) {
     const float plot_h = 92.0f;
 
     // Row 1: CPU & RAM
-    ImGui::BeginChild("CardCpu", ImVec2(half_w, 150.0f), ImGuiChildFlags_Borders);
+    ImGui::BeginChild("CardCpu", ImVec2(half_w, 152.0f), ImGuiChildFlags_Borders);
     ImGui::Text("CPU: %.1f%%  |  %.0f MHz", t.cpu_pct, t.cpu_mhz);
     ImGui::SameLine();
     draw_badge(t.is_fullscreen ? "[FULLSCREEN]" : "", colors::Orange);
@@ -86,101 +86,100 @@ void render_panel_monitor(UiState& state, const UiSnapshotData& snap) {
 
     ImGui::SameLine();
 
-    ImGui::BeginChild("CardRam", ImVec2(half_w, 150.0f), ImGuiChildFlags_Borders);
-    ImVec4 rc = ram_color(t.ram_used_gb);
+    ImGui::BeginChild("CardRam", ImVec2(half_w, 152.0f), ImGuiChildFlags_Borders);
+    ImVec4 rc = ram_color(t.ram_used_gb, rules);
+    double ram_pct = (t.ram_total_gb > 0.1) ? (t.ram_used_gb / t.ram_total_gb * 100.0) : 0.0;
+    bool show_flex = rules.ram_is_flex_dual && rules.ram_dual_channel_limit_gb > 1.0;
+
     ImGui::PushStyleColor(ImGuiCol_Text, rc);
-    ImGui::Text("RAM: %.2f / %.2f GB  (%s)", t.ram_used_gb, t.ram_total_gb,
-                t.ram_used_gb < 15.0 ? "Dual-Ch OK" : (t.ram_used_gb <= 20.0 ? "Single-Ch" : "GAN TRAN"));
+    if (show_flex) {
+        const char* ch_tag = (t.ram_used_gb <= rules.ram_dual_channel_limit_gb) ? "Dual-Ch" : "Single-Ch";
+        ImGui::Text("RAM: %.2f / %.2f GB (%.0f%%)  |  %s", t.ram_used_gb, t.ram_total_gb, ram_pct, ch_tag);
+    } else {
+        ImGui::Text("RAM: %.2f / %.2f GB (%.0f%%)", t.ram_used_gb, t.ram_total_gb, ram_pct);
+    }
     ImGui::PopStyleColor();
-    ImGui::TextDisabled("Commit: %.1f GB | Cache: %.1f GB | Delta 30s: %+.2f GB",
+    ImGui::TextDisabled("Commit: %.1f GB | Cache: %.1f GB | Biến động 30s: %+.2f GB",
                         t.ram_commit_gb, t.ram_cache_gb, t.ram_delta_30s_gb);
-    float ram_max = static_cast<float>(t.ram_total_gb > 1.0 ? t.ram_total_gb : 24.0);
+    float ram_max = static_cast<float>(t.ram_total_gb > 1.0 ? t.ram_total_gb : 16.0);
+    float warn_line = static_cast<float>(rules.ram_warn_gb > 0.5 ? rules.ram_warn_gb : (ram_max * 0.70f));
+    float ref_line = show_flex ? static_cast<float>(rules.ram_dual_channel_limit_gb) : warn_line;
+    char ram_ref_label[64]{};
+    if (show_flex) {
+        std::snprintf(ram_ref_label, sizeof(ram_ref_label), "%.0f GB Dual-Ch", rules.ram_dual_channel_limit_gb);
+    } else {
+        std::snprintf(ram_ref_label, sizeof(ram_ref_label), "Cảnh báo %.1f GB", warn_line);
+    }
     draw_plot_with_ref_line("##RamPlot", ram_arr.data(), static_cast<int>(kHistoryCap),
-                            0.0f, ram_max, rc, 16.0f, colors::Yellow, "16 GB Dual-Channel",
+                            0.0f, ram_max, rc, ref_line, colors::Yellow, ram_ref_label,
                             ImVec2(half_w - 24.0f, plot_h - 14.0f));
     ImGui::EndChild();
 
-    // Row 2: RTX Temp/Power & VRAM/iGPU
-    ImGui::BeginChild("CardRtxThermal", ImVec2(half_w, 160.0f), ImGuiChildFlags_Borders);
+    // Row 2: dGPU Temp/Power & VRAM/iGPU
+    ImGui::BeginChild("CardRtxThermal", ImVec2(half_w, 162.0f), ImGuiChildFlags_Borders);
     if (t.nvml_available) {
-        ImVec4 tc = (t.rtx_temp_c >= 83.0) ? colors::Red : (t.rtx_temp_c >= 75.0 ? colors::Yellow : colors::Orange);
-        ImGui::Text("RTX 2050: %.0f C  |  %.1f W  |  GPU %.0f%%", t.rtx_temp_c, t.rtx_power_w, t.rtx_gpu_util_pct);
+        double tw = rules.thermal_warn_c > 40.0 ? rules.thermal_warn_c : 83.0;
+        ImVec4 tc = (t.rtx_temp_c >= tw) ? colors::Red : (t.rtx_temp_c >= tw - 8.0 ? colors::Yellow : colors::Orange);
+        ImGui::Text("dGPU: %.0f°C  |  %.1f W  |  GPU %.0f%%", t.rtx_temp_c, t.rtx_power_w, t.rtx_gpu_util_pct);
+        char temp_ref_label[32]{};
+        std::snprintf(temp_ref_label, sizeof(temp_ref_label), "%.0f°C", tw);
         draw_plot_with_ref_line("##RtxTempPlot", temp_arr.data(), static_cast<int>(kHistoryCap),
-                                20.0f, 100.0f, tc, 83.0f, colors::Red, "83 C Thermal",
+                                20.0f, 100.0f, tc, static_cast<float>(tw), colors::Red, temp_ref_label,
                                 ImVec2(half_w - 24.0f, 64.0f));
+        float pwr_peak = 60.0f;
+        for (float pv : pwr_arr) {
+            if (pv * 1.15f > pwr_peak) pwr_peak = pv * 1.15f;
+        }
         draw_simple_plot("##RtxPwrPlot", pwr_arr.data(), static_cast<int>(kHistoryCap),
-                         0.0f, 60.0f, colors::Yellow, ImVec2(half_w - 24.0f, 34.0f));
+                         0.0f, pwr_peak, colors::Yellow, ImVec2(half_w - 24.0f, 34.0f));
     } else {
-        draw_badge("NVML khong kha dung (RTX dang ngu hoac thieu nvml.dll)", colors::TextMuted);
+        draw_badge("NVML không khả dụng (dGPU đang ngủ hoặc thiếu nvml.dll)", colors::TextMuted);
     }
     ImGui::EndChild();
 
     ImGui::SameLine();
 
-    ImGui::BeginChild("CardVramIgpu", ImVec2(half_w, 160.0f), ImGuiChildFlags_Borders);
+    ImGui::BeginChild("CardVramIgpu", ImVec2(half_w, 162.0f), ImGuiChildFlags_Borders);
     float vram_max = static_cast<float>(t.rtx_vram_total_mb > 100.0 ? t.rtx_vram_total_mb : 4096.0);
     ImGui::Text("VRAM: %.0f / %.0f MB  |  %u/%u MHz  |  P%u",
                 t.rtx_vram_used_mb, t.rtx_vram_total_mb,
                 t.rtx_gpu_clock_mhz, t.rtx_mem_clock_mhz, t.rtx_pstate);
     draw_simple_plot("##VramPlot", vram_arr.data(), static_cast<int>(kHistoryCap),
                      0.0f, vram_max, colors::Purple, ImVec2(half_w - 24.0f, 52.0f));
-    ImGui::Text("Intel iGPU: %.1f%%", t.igpu_util_pct);
+    ImGui::Text("iGPU: %.1f%%", t.igpu_util_pct);
     draw_simple_plot("##IgpuPlot", igpu_arr.data(), static_cast<int>(kHistoryCap),
                      0.0f, 100.0f, colors::Green, ImVec2(half_w - 24.0f, 34.0f));
     ImGui::EndChild();
 
-    // Row 3: Status cards (Tiny-ML, Power/Battery, SSD)
-    float third_w = (ImGui::GetContentRegionAvail().x - 16.0f) / 3.0f;
-    if (third_w < 160.0f) third_w = 160.0f;
-
-    ImGui::BeginChild("CardMl", ImVec2(third_w, 118.0f), ImGuiChildFlags_Borders);
-    ImGui::TextUnformatted("Tiny-ML Gatekeeper");
+    // Row 3: Clean 2-card summary row (Power/Local AI + SSD)
+    ImGui::BeginChild("CardPower", ImVec2(half_w, 118.0f), ImGuiChildFlags_Borders);
+    ImGui::TextUnformatted("Nguồn & Local AI");
     ImGui::Separator();
-    ImVec4 mc = (ml.predicted_class == MlClass::SelfShed) ? colors::Orange
-              : (ml.predicted_class == MlClass::WakeAiClassify) ? colors::Purple
-              : (ml.predicted_class == MlClass::RuleAction) ? colors::Yellow
-              : colors::Green;
-    draw_badge(to_string(ml.predicted_class).c_str(), mc);
-    if (ml.self_shed_active) {
-        ImGui::SameLine();
-        draw_badge("SELF_SHED", colors::Red);
-    }
-    ImGui::TextDisabled("Inference: %.3f ms | RAM: %.1f KB",
-                        ml.inference_ms, static_cast<double>(ml.model_ram_bytes) / 1024.0);
-    ImGui::TextDisabled("P: %.2f / %.2f / %.2f / %.2f",
-                        ml.probabilities[0], ml.probabilities[1], ml.probabilities[2], ml.probabilities[3]);
-    ImGui::EndChild();
-
-    ImGui::SameLine();
-
-    ImGui::BeginChild("CardPower", ImVec2(third_w, 118.0f), ImGuiChildFlags_Borders);
-    ImGui::TextUnformatted("Nguon & Local AI");
-    ImGui::Separator();
-    draw_badge(t.on_battery ? "Dung PIN" : "Dang cam sac (AC)", t.on_battery ? colors::Yellow : colors::Green);
+    draw_badge(t.on_battery ? "Dùng PIN" : "Đang cắm sạc (AC)", t.on_battery ? colors::Yellow : colors::Green);
     ImGui::SameLine();
     ImGui::Text("%d%%", t.battery_pct);
-    ImGui::TextDisabled("Plan: %s", t.active_power_plan.empty() ? "N/A" : t.active_power_plan.c_str());
+    ImGui::TextDisabled("Chế độ nguồn: %s", t.active_power_plan.empty() ? "N/A" : t.active_power_plan.c_str());
     if (t.ai_running) {
         ImGui::PushStyleColor(ImGuiCol_Text, colors::Purple);
-        ImGui::Text("AI: %s (idle %.1fm)", t.ai_active_model.c_str(), t.ai_idle_mins);
+        ImGui::Text("AI đang chạy: %s (rảnh %.1f phút)", t.ai_active_model.c_str(), t.ai_idle_mins);
         ImGui::PopStyleColor();
     } else {
-        ImGui::TextDisabled("AI: Dang tat (0 MB VRAM)");
+        ImGui::TextDisabled("Local AI: Đã tắt (0 MB VRAM)");
     }
     ImGui::EndChild();
 
     ImGui::SameLine();
 
-    ImGui::BeginChild("CardDisk", ImVec2(third_w, 118.0f), ImGuiChildFlags_Borders);
-    ImGui::TextUnformatted("O cung SSD");
+    ImGui::BeginChild("CardDisk", ImVec2(half_w, 118.0f), ImGuiChildFlags_Borders);
+    ImGui::TextUnformatted("Ổ cứng SSD");
     ImGui::Separator();
     if (t.disks.empty()) {
-        ImGui::TextDisabled("Chua co du lieu o cung");
+        ImGui::TextDisabled("Chưa có dữ liệu ổ cứng");
     } else {
         for (const auto& d : t.disks) {
             float frac = (d.total_gb > 0.1) ? static_cast<float>((d.total_gb - d.free_gb) / d.total_gb) : 0.0f;
             char overlay[64]{};
-            std::snprintf(overlay, sizeof(overlay), "%s  trong %.0f / %.0f GB", d.drive.c_str(), d.free_gb, d.total_gb);
+            std::snprintf(overlay, sizeof(overlay), "%s  trống %.0f / %.0f GB", d.drive.c_str(), d.free_gb, d.total_gb);
             ImGui::PushStyleColor(ImGuiCol_PlotHistogram, frac > 0.90f ? colors::Red : (frac > 0.75f ? colors::Yellow : colors::Cyan));
             ImGui::ProgressBar(frac, ImVec2(-1.0f, 18.0f), overlay);
             ImGui::PopStyleColor();
@@ -190,7 +189,7 @@ void render_panel_monitor(UiState& state, const UiSnapshotData& snap) {
 
     // Row 4: Top 5 RAM processes
     ImGui::Spacing();
-    ImGui::TextUnformatted("Top 5 Tien trinh an RAM nhieu nhat");
+    ImGui::TextUnformatted("Top 5 ứng dụng dùng RAM nhiều nhất");
     std::vector<const ProcessInfo*> sorted;
     sorted.reserve(snap.top_processes.size());
     for (const auto& p : snap.top_processes) sorted.push_back(&p);
@@ -200,12 +199,12 @@ void render_panel_monitor(UiState& state, const UiSnapshotData& snap) {
     size_t top_n = (std::min<size_t>)(5, sorted.size());
 
     if (ImGui::BeginTable("Top5Ram", 6, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
-        ImGui::TableSetupColumn("Tien trinh", ImGuiTableColumnFlags_WidthStretch, 2.0f);
+        ImGui::TableSetupColumn("Ứng dụng", ImGuiTableColumnFlags_WidthStretch, 2.0f);
         ImGui::TableSetupColumn("PID", ImGuiTableColumnFlags_WidthFixed, 68.0f);
         ImGui::TableSetupColumn("RAM (MB)", ImGuiTableColumnFlags_WidthFixed, 92.0f);
         ImGui::TableSetupColumn("VRAM (MB)", ImGuiTableColumnFlags_WidthFixed, 92.0f);
         ImGui::TableSetupColumn("CPU %", ImGuiTableColumnFlags_WidthFixed, 68.0f);
-        ImGui::TableSetupColumn("Thao tac", ImGuiTableColumnFlags_WidthFixed, 145.0f);
+        ImGui::TableSetupColumn("Thao tác", ImGuiTableColumnFlags_WidthFixed, 150.0f);
         ImGui::TableHeadersRow();
 
         for (size_t i = 0; i < top_n; ++i) {
@@ -234,7 +233,7 @@ void render_panel_monitor(UiState& state, const UiSnapshotData& snap) {
             ImGui::EndDisabled();
             ImGui::SameLine();
             ImGui::BeginDisabled(p.exe_path.empty());
-            if (ImGui::SmallButton(p.user_pinned ? "Unpin" : "Pin")) {
+            if (ImGui::SmallButton(p.user_pinned ? "Bỏ ghim" : "Ghim")) {
                 if (p.user_pinned) {
                     state.enqueue("unpin_app", {{"exe_path", p.exe_path}}, "unpin_app");
                 } else {

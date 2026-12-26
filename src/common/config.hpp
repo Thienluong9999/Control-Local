@@ -30,6 +30,7 @@ struct AppConfigBundle {
 };
 
 AppConfigBundle load_config_bundle(const std::filesystem::path& root);
+RulesConfig calibrate_rules_for_hardware(const RulesConfig& base, double ram_total_gb, double vram_total_mb);
 RulesConfig load_rules_config(const std::filesystem::path& root);
 bool save_rules_config(const std::filesystem::path& root, const RulesConfig& rules);
 AiProfilesConfig load_ai_profiles_config(const std::filesystem::path& root);

@@ -12,17 +12,23 @@
 
 - **Ultra-Low Footprint:**
   - `cl_daemon.exe` idles around **~6–10 MB RAM** and **0 MiB dGPU VRAM** (headless, zero polling waste).
-  - `cl_ui.exe` runs only when you open the Dashboard, rendered on the **Intel/integrated GPU** via DirectX 11 + Dear ImGui, and exits cleanly when closed.
+  - `cl_ui.exe` runs only when you open the Dashboard, rendered on the **integrated GPU** via DirectX 11 + Dear ImGui, and exits cleanly when closed.
   - `cl_elevated.exe` runs only on demand via a 1-time Scheduled Task and exits immediately (**0 MB retained RAM**).
+- **Automatic First-Run Hardware Calibration:**
+  - On first launch, Control Local detects your machine's real physical RAM and dGPU VRAM and automatically calibrates safe thresholds (`ram_warn_gb = 70%`, `ram_critical_gb = 88%`, plus `self_shed_ram_free_gb`, `wake_ai_min_ram_free_gb`, and `wake_ai_min_vram_free_mb`).
+  - Calibrated values are saved to gitignored **`config/rules.local.json`**, so upgrades and Git pulls never overwrite your machine's settings.
+  - RAM warning/critical colors and chart reference lines on both the Mini Hardware Bar and Dashboard adapt dynamically to your calibrated rules.
+  - The offline Tiny-ML trainer (`tools/train_gatekeeper.py`) also auto-detects host RAM/VRAM (with optional `--ram-gb` and `--vram-mb` overrides) to scale synthetic training and regression tests proportionally.
 - **Anti-Cheat Safe by Design:** Zero `PROCESS_VM_READ`/`PROCESS_VM_WRITE`, zero `PROCESS_ALL_ACCESS`, zero Ring-0 drivers (`WinRing0`), zero global hooks (`SetWindowsHook`), and zero `CreateRemoteThread`. Protected system processes and known Anti-Cheat binaries are on an immutable deny-list.
 - **Hybrid 3-Layer Decision Engine:**
-  1. **Deterministic Rules** (RAM/VRAM/thermal thresholds, hysteresis, self-shedding during heavy games/workloads).
+  1. **Deterministic Rules** (calibrated RAM/VRAM/thermal thresholds, hysteresis, self-shedding during heavy games/workloads).
   2. **Tiny-ML Gatekeeper** (embedded 16-feature GBDT in C++, zero Python runtime needed).
   3. **On-Demand Local AI Classifier** (optional compact GGUF model spawned inside a Kill-on-Close Job Object with strict GBNF grammar -> exits immediately to restore **0 MiB VRAM**).
 - **Human-in-the-Loop Safety:**
   - 3-Tier `SafetyGuard` (`Tier 0` safe auto, `Tier 1` auto + notify, `Tier 2` explicit user approval, `Blocked`).
+  - A compact top **Approval Banner** appears on any tab whenever a Tier-2 AI proposal awaits approval.
   - Full JSONL audit trail (`logs/audit.jsonl`) and one-click **Rollback** for reversible actions.
-- **Storage Cleanup & Fast File Search (Tab 7):**
+- **Storage Cleanup & Fast File Search (Tab 4):**
   - Parallel C++20 Win32 scanner (`FindFirstFileExW` + bounded heaps, `< 4 MB` peak RAM).
   - 3-stage exact duplicate detection (size -> partial FNV-1a -> hardware-accelerated CNG SHA-256).
   - Zero persistent disk index; fast in-RAM session search (`multi-token`, `*.ext`, `ext:`, `>100MB`, `>30d`).
@@ -53,6 +59,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\build.ps1" -Config 
 ctest --test-dir "build" --output-on-failure
 ```
 
+### Standalone Portable Release Package (No VC++ Redistributable Required)
+Builds are compiled with the static MSVC runtime (`/MT`), so the binaries run standalone on clean Windows 10/11 machines without installing Visual C++ Redistributables. To create a portable Release `.zip`:
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\package_release.ps1"
+```
+This packages the binaries, public templates, and scripts while excluding local overrides (`config/rules.local.json`, `config/ai_profiles.local.json`), logs, and runtime state.
+
 ### Start Control Local
 - Launch `build\cl_daemon.exe` to start the background tray icon and Mini Hardware Bar.
 - Right-click the tray icon -> **Open Dashboard** (or run `build\cl_ui.exe`).
@@ -75,7 +88,7 @@ To have **Control Local** start silently in the background every time you sign i
 - **Option 3 — Startup folder (`shell:startup`):**
   Press `Win + R` -> type `shell:startup` -> place a shortcut pointing to `build\cl_daemon.exe`.
 
-> **Tip:** You can also enable/disable `ControlLocalDaemon` anytime in **Tab 3 (Background & Startup)** or **Task Manager → Startup apps**.
+> **Tip:** You can also enable/disable `ControlLocalDaemon` anytime in **Tab 2 (`Ứng dụng` → `Khởi động`)** or **Task Manager → Startup apps**.
 
 ### Optional 1-Time Admin Setup (Standby Purge & Read-Only Admin Deep Scan)
 By default, Control Local runs completely in user mode. To enable **Standby Memory Purge**, optional allowlisted Windows service toggling, and **Read-Only Admin Deep Scan / NTFS MFT Search** without repeated UAC prompts:
@@ -90,51 +103,51 @@ This registers the `ControlLocalElevated` Scheduled Task once (1 UAC prompt). Fu
 
 ## User Guide (Hướng dẫn sử dụng)
 
+### Unified 5 Operating Modes (Mini Bar ↔ System Tray ↔ Dashboard Header)
+All three surfaces use the exact same mode names and semantic colors so the active state is unmistakable:
+
+| Mode | Color | Purpose |
+|---|---|---|
+| **`Auto`** | Green | Default smart mode: rules + Tiny-ML manage trimming, EcoQoS, and idle AI automatically |
+| **`Gaming`** | Orange | Prioritizes gaming responsiveness and reduces background contention |
+| **`AI Work`** | Purple | Keeps headroom ready for Local AI workloads |
+| **`Eco`** | Cyan | Aggressive power-saving & background efficiency |
+| **`Manual`** | Gray | Pauses all automated interventions while keeping telemetry and manual controls active |
+
 ### System Tray & Mini Hardware Bar (`Ctrl+Alt+H`)
-- **System Tray Icon:** Quick access to Operating Modes (`Auto`, `Gaming`, `AI / Coding`, `Eco`, `Manual Pause`), Open Dashboard, Toggle Mini Bar, and Exit.
-- **Mini Hardware Bar (`Ctrl+Alt+H`):** Press **`Ctrl+Alt+H`** from anywhere to toggle the compact always-on-top telemetry strip (CPU, RAM, dGPU temp/util/VRAM, active mode). Auto-hides during fullscreen apps when `hud_auto_hide_fullscreen` is enabled.
+- **System Tray Icon:** Quick access to all 5 unified modes (`Auto`, `Gaming`, `AI Work`, `Eco`, `Manual`) with a checkmark on the active mode, plus Open Dashboard, Toggle Mini Bar, and Exit.
+- **Mini Hardware Bar (`Ctrl+Alt+H`):** Press **`Ctrl+Alt+H`** from anywhere to toggle the compact always-on-top telemetry strip (CPU, RAM colored dynamically from your calibrated `rules.local.json`, dGPU temp/util/VRAM, and active mode pill including `SHED` overlay when self-shedding).
+  - **`Gaming` / `AI` quick buttons:** Highlight brightly in Orange / Purple when active; clicking an already-active mode button toggles cleanly back to **`Auto`**.
+  - **`Trim` button:** Triggers a quick working-set trim and flashes **`OK ✓`** briefly for instant visual feedback.
+  - **`Bg` button:** Indicates whether background app groups are currently paused (`Bg:ON`).
+  - Auto-hides during fullscreen apps when `hud_auto_hide_fullscreen` is enabled.
 
-### Dashboard Walkthrough — 7 Tabs
+### Dashboard Walkthrough — 4 Main Tabs + `Cài đặt & Nhật ký`
+The Dashboard Header shows 5 clean 1-click mode buttons (`Auto`, `Gaming`, `AI Work`, `Eco`, `Manual`) plus `[Trim RAM]`, `[Stop AI]`, `[Mini Bar]`, and status badges. Whenever a Tier-2 AI proposal awaits confirmation, a compact yellow **Approval Banner** appears at the top of the window across every tab with inline `[Duyệt]`, `[Từ chối]`, and `[Xem tất cả]` buttons.
 
-#### 1. Monitor
-Real-time overview of CPU, RAM (used/free/commit/cache/delta), Intel iGPU, NVIDIA RTX dGPU (temp, power, clocks, VRAM, utilization), battery state, foreground app detection, active power plan, and quick mode switching.
+#### 1. `Tổng quan` (Monitor)
+4 live auto-scaled charts (CPU, RAM with dynamic calibrated warning line, iGPU, and dGPU temp/VRAM/utilization), a compact **Power / Local AI / Disk** strip, and the **Top 5 RAM** applications list.
 
-#### 2. Processes
-Sortable live process table with RAM, private bytes, VRAM, CPU %, EcoQoS status, GPU routing preference, category, and background policy. Supports **Pin / Unpin** (`user_pinned` protects an app from automated changes), EcoQoS toggle, working-set trim, and confirmed termination of non-protected processes.
+#### 2. `Ứng dụng` (Apps & Startup)
+Unified into 2 sub-tabs (no duplicate process tables):
+- **`Đang chạy`:** Live sortable process table with quick filters (`Chỉ User apps`, `Chỉ App nền`, `Dùng VRAM`, `Đã ghim`), inline background policy selector (`Giữ | Eco+Trim | Tạm đóng`), toolbar `[Tạm đóng nhóm nền]` / `[Khôi phục nhóm]`, and per-app `Trim` / `Eco` / `iGPU` / `dGPU` / `Ghim` / `Đóng` actions.
+- **`Khởi động`:** Inspect and toggle `HKCU` Startup entries (including `ControlLocalDaemon`).
 
-#### 3. Background & Startup
-Manage background app policies (`keep_alive`, `eco_trim`, `pause_on_heavy`), pause/restore background app groups before heavy sessions, inspect and toggle `HKCU` Startup entries, and view/control optional allowlisted Windows services (when enabled).
+#### 3. `GPU & Local AI`
+- Manage per-app **DirectX GPU Preferences** (`HKCU` `iGPU` / `dGPU` / `User Pin`) and scan game/app folders for executables.
+- Configure and launch **dynamic GGUF Local AI profiles**, the **on-demand classifier**, and custom **`.bat` / `.cmd` / `.ps1` / `.exe` extensions**.
+- Compact **Windows Power Plan** selector and **Elevated Helper** status strip.
 
-#### 4. Hardware & Local AI / Extensions
-- Manage per-app **DirectX GPU Preferences** (`HKCU` iGPU / dGPU / default) and scan folders for executables.
-- Switch **Windows Power Plans** (`High Performance`, `Balanced`, `Power Saver`) and toggle transparency effects.
-- Launch, stop, and configure **Local AI GGUF model profiles**, the **on-demand classifier**, and custom **`.bat` / `.cmd` / `.ps1` / `.exe` extensions**.
+#### 4. `Dọn rác & File` (Storage Cleanup & Fast File Search)
+- **Fast Search Bar:** Supports multi-token AND matching (`log error 2026`), wildcards (`*.gguf`, `cache_*.tmp`), inline filters (`ext:log,tmp`, `>100MB`, `<50MB`, `>30d`), and optional **`Quét sâu Admin (MFT - chỉ đọc)`** when the elevated task is installed.
+- **Cleanup Modes:** **Quét rác nhanh (Quick Junk)**, **File lớn (>200 MB)**, **Tìm trùng lặp (SHA-256)** via 3-stage CNG SHA-256, **Quét thư mục (Custom Folder)**, **Quét sâu Admin (chỉ đọc)**, and **Hủy (Cancel)**.
+- **Manual AI Advisor (`Phân tích mục lạ bằng AI`):** Runs only on click, inspects up to 20 ambiguous items using your configured 3B–8B tool-calling GGUF model, returns short `safe` / `review` / `keep` advice, and releases 100% VRAM immediately.
+- **Safe Deletion Modal:** Automated systems (`rule`, `tiny_ml`, `spark_ai`) can **never** delete files. Defaults to **Chuyển vào Thùng rác (Recycle Bin — An toàn)**; **Permanent Delete** requires checking an explicit confirmation checkbox first.
 
-#### 5. Rules & Tiny-ML
-Edit runtime thresholds (`ram_warn_gb`, `ram_critical_gb`, `self_shed_*`, `thermal_warn_c`, `ai_auto_idle_mins`, `poll_interval_*`, etc.), inspect the embedded 16-feature Tiny-ML Gatekeeper (version, trees, inference latency, telemetry row count, gold labels), and trigger offline retraining (`tools/train_gatekeeper.py`).
-
-#### 6. AI Approvals & Audit / Rollback
-- Review **Tier 2 Pending Proposals** (from rules or the on-demand Local AI classifier) with reasoning, app category, confidence score, and countdown timer. Approve or Reject with one click.
-- Browse the complete **Audit Log** (`logs/audit.jsonl`) and click **Rollback** on reversible actions to undo changes cleanly.
-
-#### 7. Storage Cleanup & Fast File Search (`Dọn rác & Tìm File`)
-- **Fast Search Bar:** Supports:
-  - Multi-token AND matching (case-insensitive): `log error 2026`
-  - Wildcards: `*.gguf`, `cache_*.tmp`
-  - Inline filters: `ext:log,tmp`, `>100MB`, `<50MB`, `>30d`
-  - Optional checkbox **`Quét sâu Admin (MFT - chỉ đọc)`** when the elevated task is installed for near-instant whole-drive NTFS MFT filename search.
-- **Cleanup Modes:**
-  - **Quét rác nhanh (Quick Junk):** Temp and dev cache folders.
-  - **File lớn (>200 MB):** Largest files across the selected target.
-  - **Tìm trùng lặp (SHA-256):** Exact duplicate groups verified by 3-stage CNG SHA-256.
-  - **Quét thư mục (Custom Folder):** Scan any folder you choose.
-  - **Quét sâu Admin (chỉ đọc):** Elevated parallel metadata scan (read-only).
-  - **Hủy (Cancel):** Immediately stops the scan and frees temporary RAM.
-- **Manual AI Advisor (`Phân tích mục lạ bằng AI`):** Only runs when you click the button. Sends a compact summary of up to 20 ambiguous items to your configured 3B–8B tool-calling GGUF model, shows short `safe` / `review` / `keep` advice, and immediately releases 100% VRAM.
-- **Safe Deletion Modal:**
-  - Automated systems (`rule`, `tiny_ml`, `spark_ai`) can **never** delete files.
-  - Default action: **Chuyển vào Thùng rác (Recycle Bin — An toàn)**.
-  - Opt-in **Permanent Delete**: Requires checking the explicit confirmation box **`Xóa vĩnh viễn (không qua Thùng rác — không thể khôi phục)`** before the permanent delete button is unlocked.
+#### `Cài đặt & Nhật ký [N]` (Settings, Tiny-ML, Approvals & Audit)
+Two clean sub-tabs tucked at the bottom of the sidebar:
+- **`Cài đặt`:** 4 everyday controls (RAM thresholds with **`[Tự cân chỉnh theo cấu hình máy]`**, Thermal Warn & Auto-Stop AI, AI Auto-Idle / Battery, Mini Bar auto-hide), a compact 1-row Tiny-ML status strip with **`[Huấn luyện lại theo thói quen]`**, plus collapsed **`Nâng cao (Chuyên gia)`** (technical sliders/polling/hysteresis/Flex-RAM) and collapsed **`Hồ sơ ứng dụng đã học`** sections.
+- **`Duyệt AI & Nhật ký`:** Full queue of **Tier-2 Pending Proposals** (reasoning, category, confidence, countdown, `[Duyệt]` / `[Từ chối]`) and the complete **Audit Log** (`logs/audit.jsonl`) with one-click **Rollback** for reversible actions.
 
 ---
 
@@ -142,7 +155,7 @@ Edit runtime thresholds (`ram_warn_gb`, `ram_critical_gb`, `self_shed_*`, `therm
 
 Control Local keeps personal paths out of Git. Configure your own models and scripts in either of two ways:
 
-1. **Via Dashboard Tab 4 (Hardware & Local AI / Extensions):** Edit the `llama-server.exe` path, classifier model, GGUF profiles, or `.bat` / `.ps1` script extensions and click **Save** (automatically written to `config/ai_profiles.local.json`).
+1. **Via Dashboard Tab 3 (`GPU & Local AI`):** Edit the `llama-server.exe` path, classifier model, GGUF profiles, or `.bat` / `.ps1` script extensions and click **Save** (automatically written to `config/ai_profiles.local.json`).
 2. **Directly via `config/ai_profiles.local.json`** (gitignored — copy from `config/ai_profiles.json` as a template):
 
 ```json

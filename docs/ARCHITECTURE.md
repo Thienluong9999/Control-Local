@@ -10,8 +10,8 @@ Control Local is intentionally split into three small native C++20 executables t
 
 ```mermaid
 flowchart TB
-    subgraph USER_UI["cl_ui.exe (User-Mode, On-Demand, Intel iGPU)"]
-        DASH["DX11 + Dear ImGui Dashboard\n7 Tabs (exits on close -> 0 MB RAM)"]
+    subgraph USER_UI["cl_ui.exe (User-Mode, On-Demand, Integrated GPU)"]
+        DASH["DX11 + Dear ImGui Dashboard\n4 Main Tabs + Settings/Logs (exits on close -> 0 MB RAM)"]
     end
 
     subgraph USER_DAEMON["cl_daemon.exe (User-Mode, Persistent, ~6-10 MB RAM, 0 MiB VRAM)"]
@@ -72,7 +72,8 @@ flowchart TB
 | `pin_app` / `unpin_app` | Marks/unmarks an executable as `user_pinned` |
 | `toggle_hud` | Shows/hides the Mini Hardware Bar (`Ctrl+Alt+H`) |
 | `retrain_ml` | Launches offline GBDT retraining (`tools/train_gatekeeper.py`) |
-| `update_rules` | Updates and persists `config/rules.json` thresholds |
+| `update_rules` | Updates and persists runtime thresholds to gitignored `config/rules.local.json` |
+| `calibrate_rules` | Re-calibrates RAM/VRAM thresholds from host hardware (`70%` warn / `88%` critical) and saves to `config/rules.local.json` |
 | `query_extras` | Queries GPU prefs, HKCU startup apps, allowlisted services, AI profiles, and task status |
 | `save_ai_profiles` | Saves user Local AI & extension profiles to gitignored `config/ai_profiles.local.json` |
 | `trigger_ai_classify` | Runs the on-demand classifier for ambiguous running processes |
@@ -130,6 +131,8 @@ All actions route through `ControllerRegistry` (`src/controllers/controller_regi
   - `f4` `rtx_vram_used_mb`, `f5` `rtx_vram_free_mb`, `f6` `rtx_gpu_util_pct`, `f7` `rtx_temp_c`
   - `f8` `is_fullscreen`, `f9` `fg_app_class`, `f10` `unknown_heavy_count`, `f11` `ai_running`
   - `f12` `ai_idle_mins`, `f13` `on_battery`, `f14` `bg_heavy_ram_gb`, `f15` `manual_pause_mode`
+- **Configuration Override Pattern:** `load_rules_config()` reads gitignored `config/rules.local.json` if present (falling back to tracked template `config/rules.json`), and `save_rules_config()` writes atomically to `config/rules.local.json`. First-run auto-calibration executes once when `auto_calibrated == false`.
+- **Hardware-Adaptive Retraining:** `tools/train_gatekeeper.py` auto-detects host physical RAM and VRAM (with optional `--ram-gb <float>` and `--vram-mb <float>` CLI overrides) to scale oracle policy boundaries and the 17-case Safety Regression Suite dynamically, storing `calibrated_ram_gb` / `calibrated_vram_mb` metadata inside `config/gatekeeper_model.json`.
 - **Telemetry Logging:** 5 MB rotating CSV; user-confirmed corrections are written as Gold Labels (`weight = 5.0`).
 - **Safety Regression Suite:** `tests/test_safety_guard.cpp` verifies core SafetyGuard invariants across 17 regression scenarios.
 
