@@ -16,11 +16,11 @@
   - **Dashboard UI (`ControlLocal.exe --ui`):** instant launch with a pre-rendered live Frame 1 (no white flash or `[OFFLINE]` blink), smooth **60 FPS VSync Flip-Model DX11** (`DXGI_SWAP_EFFECT_FLIP_DISCARD`) rendered on the **Intel/AMD integrated GPU** with event-driven idle (`MsgWaitForMultipleObjects`, **`< 0.5%` CPU** when still), and exits cleanly when closed (**0 MB retained RAM**).
   - **Elevated Helper (`ControlLocal.exe --elevated --from-task`):** runs only on demand via a 1-time Scheduled Task and exits immediately (**0 MB retained RAM**).
   - **Zero-Command First-Run Setup & Permissions Dialog:** on first launch, `ControlLocal.exe` opens a compact permissions window where you can tick **Auto-start & run in background with Windows** (~8 MB RAM, 0 MiB VRAM, no Admin needed) and optionally enable the **1-time Admin Helper** (Read-Only MFT Deep Scan, Standby Purge, and ETW FPS permission, 1 UAC prompt) — without pasting any PowerShell commands. You can re-open or toggle permissions anytime from the System Tray **`Quyền & Hệ thống`** submenu or Dashboard **`Cài đặt`**.
-- **v1.5.0 Gaming OSD & Real-Time FPS (Anti-Cheat Safe, 0 MiB dGPU VRAM):**
-  - **5 core FPS metrics via Windows ETW:** live **FPS**, **Frametime (ms)**, **Average FPS**, **1% Low FPS**, and a **Frametime / FPS graph** collected via kernel Event-ID-filtered Windows ETW (`DXGI`, `D3D9`, `DxgKrnl`) with zero DLL injection, zero DirectX/Vulkan hooks, zero memory reads, and **0 MiB dGPU VRAM**.
-  - **Auto-Morph between Desktop and Game/3D:** shows the classic Mini Hardware Bar on the desktop with ETW stopped (`~0.03%` CPU), automatically hides the Mini Bar and shows the translucent click-through Gaming OSD after entering a game/3D app (`1.5s` hysteresis; browsers, IDEs, and media players are excluded even in fullscreen), and collapses back to the classic Mini Bar **`4.0s`** after exiting the game.
-  - **MSI Afterburner-style customizable OSD:** defaults to the 5 FPS metrics (plus API/app tag) and lets you toggle individual **GPU** (usage, temp, VRAM, power/clock), **CPU** (usage, temp, turbo clock), and **RAM** metrics in **Dashboard `Cài đặt`**, complete with 3 one-click presets, a **10s live preview**, 3 auto-fit layouts (**Compact Card**, **Micro Strip**, **Pure Transparent 0%**), 4 corners or drag-unlock positioning, and **0–90% flat alpha transparency** with zero DWM blur-behind overhead.
-  - **Honest ETW Permission & Fullscreen Notes:** ETW requires a 1-time user permission (`Performance Log Users` group via `--install-task` + ~50 ms `ControlLocalElevated` fallback for immediate same-session use). Supports **Borderless Fullscreen**, **Windowed**, and **DX12 / DX11 Flip-Model (Fullscreen Optimizations)** games; legacy **True Exclusive Fullscreen (FSE)** is intentionally not hooked to keep Anti-Cheat safety intact.
+- **v1.5.1 Gaming OSD & Real-Time FPS (Anti-Cheat Safe, 0 MiB dGPU VRAM):**
+  - **Real-time FPS metrics via Windows ETW:** live **FPS**, **Frametime (ms)**, **Average FPS**, **1% Low FPS**, **0.1% Low FPS** (optional toggle), and a **Frametime / FPS graph** collected via kernel Event-ID-filtered Windows ETW (`DXGI`, `D3D9`, `DxgKrnl`) with zero DLL injection, zero DirectX/Vulkan hooks, zero memory reads, and **0 MiB dGPU VRAM**.
+  - **Auto-Morph between Desktop and Game/3D:** shows the classic Mini Hardware Bar on the desktop with ETW stopped (`~0.03%` CPU), automatically hides the Mini Bar and shows the translucent click-through Gaming OSD after entering a game/3D app (`1.5s` hysteresis; desktop, launchers, browsers, IDEs, and media players are excluded even in fullscreen or `Gaming` mode). Closing a game process restores the classic Mini Bar (`HWND_TOPMOST`) in **`< 1s`**, while Alt-Tabbing while the game remains running uses the configurable delay (`1–8s`, default **`3s`**).
+  - **MSI Afterburner-style customizable OSD:** defaults to the 5 core FPS metrics (plus API/app tag) and lets you toggle individual **GPU** (`%`, `°C`, VRAM, Power `W`, Clock `MHz`), **CPU** (`%`, `°C`, turbo clock), and **System** (`RAM`, `Battery/AC`, Clock `HH:MM`) metrics inside **Dashboard `Cài đặt` -> `Gaming OSD (MSI)`**. Includes **4 one-click presets**, a **30s live preview**, **4 auto-fit layouts** (`card`, `msi` vertical table, `strip`, `minimal`), **4 color themes** (`modern`, `msi_classic`, `neon`, `mono`), scale **`85–140%`**, refresh **`2 / 4 / 8 Hz`**, border and graph height (`24 / 34 / 48 px`) options, 4 corners or drag-unlock positioning, and **0–90% flat alpha transparency** with zero DWM blur-behind overhead.
+  - **Tray quick controls & ETW permission:** System Tray **`Gaming OSD & FPS`** submenu provides quick metric toggles, 2 presets, layout switching, and **`Mở Cài đặt Gaming OSD (Kiểu MSI)...`**. ETW requires a 1-time user permission (`Performance Log Users` group via `--install-task` + ~50 ms `ControlLocalElevated` fallback for immediate same-session use). Supports **Borderless Fullscreen**, **Windowed**, and **DX12 / DX11 Flip-Model (Fullscreen Optimizations)** games; legacy **True Exclusive Fullscreen (FSE)** is intentionally not hooked to keep Anti-Cheat safety intact.
 - **v1.4.0 Performance Highlights:**
   - **Instant Launch & Pre-Rendered Live Frame 1:** waits briefly for the initial live snapshot before showing the window, eliminating blank flashes and `[OFFLINE]` flickers.
   - **Smooth 60 FPS VSync Flip-Model DX11 on iGPU:** adaptive event-driven rendering sleeps with `MsgWaitForMultipleObjects` when idle (`< 0.5%` CPU) and wakes in `< 1 ms` on input or new telemetry.
@@ -165,29 +165,31 @@ All three surfaces use the exact same mode names and semantic colors so the acti
 | **`Eco`** | Cyan | Aggressive power-saving & background efficiency |
 | **`Manual`** | Gray | Pauses all automated interventions while keeping telemetry and manual controls active |
 
-### Gaming OSD & Real-Time FPS (v1.5.0)
+### Gaming OSD & Real-Time FPS (v1.5.1)
 Control Local switches automatically between the desktop **Mini Hardware Bar** and a translucent click-through **Gaming OSD**:
 
 - **Desktop state:** classic Mini Hardware Bar is shown; ETW tracing is stopped (`~0.03%` CPU).
-- **Game / 3D state:** detected after `1.5s` of sustained game/3D activity (or immediately in `Gaming` mode). Browsers, IDEs, chat, and media players are excluded even in fullscreen. When `hide_mini_bar_in_game` is enabled, the Mini Bar hides automatically and restores to its previous edge/position `4.0s` after you exit the game.
-- **5 default FPS metrics:** **FPS**, **Frametime (ms)**, **Average FPS**, **1% Low FPS**, and a **Frametime / FPS graph** (plus API/app tag), measured via Anti-Cheat-safe Windows ETW (`DXGI`, `D3D9`, `DxgKrnl`) with kernel Event ID filtering, zero DLL injection, zero DirectX/Vulkan hooks, and **0 MiB dGPU VRAM**.
-- **Customizable metrics & layouts (Dashboard `Cài đặt` -> `Gaming OSD & FPS`):**
-  - Tick individual **FPS** (6 toggles), **GPU** (usage, temp, VRAM, power & clock), **CPU** (usage, temp, turbo clock), and **RAM** items. The OSD auto-fits strictly to the enabled rows.
-  - 3 one-click presets: **`Mặc định Chỉ FPS`**, **`Đầy đủ kiểu MSI`**, and **`Tối giản`**.
-  - 3 layouts: **Compact Card (`card`)**, **Micro Strip (`strip`, 28 px at 96 DPI)**, and **Pure Transparent (`minimal`, 0% background with drop-shadow text)**.
-  - Positioning: 4 screen corners (`top_left`, `top_right`, `bottom_left`, `bottom_right`) or unlocked custom drag position (`custom_x`, `custom_y`), with **0–90% flat alpha transparency** (zero DWM blur-behind overhead).
-  - **`Xem trước 10s`:** previews the live OSD directly on the desktop using synthetic FPS data alongside real CPU/GPU/RAM readings while you tune layout, metrics, and opacity.
+- **Game / 3D state:** detected after `1.5s` of sustained game/3D activity (or immediately in `Gaming` mode when a real 3D/game signal is active). Empty desktop, game launchers (Steam, Riot Client, Epic, Battle.net, Ubisoft, EA, GOG), browsers, IDEs, chat, and media players are excluded even in fullscreen or `Gaming` mode. When `hide_mini_bar_in_game` is enabled, the Mini Bar hides only while a game is actually detected.
+- **Fast exit & Alt-Tab restoration:** closing the tracked game process disables the OSD and restores the classic Mini Hardware Bar (`HWND_TOPMOST`) to its docked edge in **`< 1s`**. Alt-Tabbing while the game remains running waits for the configured delay (`1–8s`, default **`3s`**). An optional setting (`auto_reset_gaming_mode_on_exit`) resets `Gaming` mode back to `Auto` on process exit.
+- **FPS & hardware metrics:** defaults to 5 core FPS metrics (**FPS**, **Frametime (ms)**, **Average FPS**, **1% Low FPS**, **Frametime / FPS graph**) plus API/app tag, measured via Anti-Cheat-safe Windows ETW (`DXGI`, `D3D9`, `DxgKrnl`) with kernel Event ID filtering, zero DLL injection, zero DirectX/Vulkan hooks, and **0 MiB dGPU VRAM**.
+- **Customizable metrics & appearance (`Cài đặt` -> `Gaming OSD (MSI)`):**
+  - 4-column metric checklist: **FPS** (7 items including **`0.1% Low FPS`**), **GPU** (`%`, `°C`, VRAM, separate Power `W` & Clock `MHz`), **CPU** (`%`, `°C`, turbo clock), and **System** (`RAM`, `Pin / Nguồn AC`, `Đồng hồ HH:MM`). The OSD auto-fits strictly to the enabled rows.
+  - 4 one-click presets: **`Mặc định Chỉ FPS`**, **`Gaming + Nhiệt độ CPU/GPU`**, **`MSI Đầy đủ`**, and **`Tối giản`**.
+  - 4 layouts: **Thẻ kính tối (`card`)**, **Bảng dọc kiểu MSI (`msi`)**, **Thanh siêu mảnh (`strip`)**, and **Trong suốt 0% (`minimal`)**.
+  - 4 color themes: **`modern`**, **`msi_classic`**, **`neon`**, and **`mono`**.
+  - Appearance tuning: scale **`85–140%`**, refresh rate **`2 / 4 / 8 Hz`**, opacity **`0–90%`** (flat alpha, zero DWM blur-behind), optional border, graph mode (`frametime` / `fps`), graph height (`24 / 34 / 48 px`), and 4 screen corners or unlocked custom drag position (`custom_x`, `custom_y`).
+  - **`Xem trước trực tiếp (30s)`:** previews the live OSD directly on the desktop using synthetic FPS data (including `0.1% Low`) alongside real CPU/GPU/RAM readings while you tune layout, theme, metrics, and scale.
 - **Global hotkeys:**
 
 | Hotkey | Action |
 |---|---|
-| `Ctrl+Alt+F` | Toggle Gaming OSD on/off (manual override; clears on next game state transition) |
-| `Ctrl+Alt+G` | Cycle layout (`card` -> `strip` -> `minimal`) |
+| `Ctrl+Alt+F` | Toggle Gaming OSD on/off (manual override; turning off at desktop clears override and restores Mini Bar immediately) |
+| `Ctrl+Alt+G` | Cycle layout (`card` -> `msi` -> `strip` -> `minimal` -> `card`) |
 | `Ctrl+Alt+Shift+F` | Unlock/lock mouse drag to reposition the OSD |
-| `Ctrl+Alt+R` | Reset session Average FPS and 1% Low FPS |
+| `Ctrl+Alt+R` | Reset session Average FPS, 1% Low FPS, and 0.1% Low FPS |
 | `Ctrl+Alt+H` | Toggle the desktop Mini Hardware Bar |
 
-- **System Tray submenu (`Gaming OSD & FPS`):** toggle OSD, toggle auto-switch on game entry/exit, switch layout/corner/drag unlock, choose opacity (`0%`, `45%`, `72%`, `88%`), switch graph mode (`Frametime ms` / `FPS`), trigger `Xem trước 10s`, and reset Avg/1% Low.
+- **System Tray submenu (`Gaming OSD & FPS`):** includes **`Mở Cài đặt Gaming OSD (Kiểu MSI)...`** (jumps directly to `Cài đặt` -> `Gaming OSD (MSI)` via `--tab=osd` or `WM_APP + 11` if the Dashboard is already open), **`Chọn chỉ số nhanh`** (`GPU % & °C`, `GPU VRAM & W/MHz`, `CPU % & °C & GHz`, `RAM`, `0.1% Low`, `Biểu đồ`, plus presets `Mặc định Chỉ FPS` and `MSI Đầy đủ`), toggle OSD, toggle auto-switch, switch among all 4 layouts, pick corner/drag unlock, opacity (`0%`, `45%`, `72%`, `88%`), graph mode, `Xem trước 30s`, and Reset Avg.
 - **1-time ETW permission & fullscreen scope:** running `--install-task` (or clicking **`Cấp quyền ETW 1 lần`** in Settings) adds your user to the Windows `Performance Log Users` group (`S-1-5-32-559`) and enables the allowlisted `ControlLocalElevated` fallback (`fps-etw-start` / `fps-etw-stop`, ~50 ms execution, 0 MB retained RAM) for immediate same-session tracing without rebooting. If permission has not been granted yet, the OSD still displays CPU/GPU/RAM metrics cleanly without crashing. Borderless Fullscreen, Windowed, and DX12/DX11 Flip-Model games are supported; legacy True Exclusive Fullscreen (FSE) is intentionally not hooked.
 
 ### System Tray & Mini Hardware Bar (`Ctrl+Alt+H`)
@@ -197,7 +199,7 @@ Control Local switches automatically between the desktop **Mini Hardware Bar** a
   - **Right-Click Context Menu:** pin directly to any edge (`Trên` / `Dưới` / `Trái (Dọc)` / `Phải (Dọc)`), hide the bar, or open the Dashboard.
   - **Persistence & Display Resilience:** remembers the last dock edge and position in `config/rules.local.json`, scales crisply with **Per-Monitor DPI v2**, and automatically re-clamps on display/resolution changes (`WM_DISPLAYCHANGE` / `WM_DPICHANGED`) so it never gets lost off-screen.
   - **`Gaming` / `AI` quick buttons:** Highlight brightly in Orange / Purple when active; clicking an already-active mode button toggles cleanly back to **`Auto`**.
-  - **`Trim` button:** Triggers a quick working-set trim and flashes **`OK ✓`** briefly for instant visual feedback.
+  - **`Trim` button:** Triggers a quick working-set trim and flashes **`OK`** briefly for instant visual feedback.
   - **`Bg` button:** Indicates whether background app groups are currently paused (`Bg:ON`).
   - **Fullscreen Auto-Hide:** hides automatically during both **Exclusive** and **Borderless Fullscreen** apps/videos when `hud_auto_hide_fullscreen` is enabled.
 
@@ -223,9 +225,16 @@ Unified into 2 sub-tabs (no duplicate process tables):
 - **Manual AI Advisor (`Phân tích mục lạ bằng AI`):** Runs only on click, inspects up to 20 ambiguous items using your configured 3B–8B tool-calling GGUF model, and releases 100% VRAM immediately. Protected by an **Anti-Hallucination Safety Lock**: AI can explain or downgrade to **`Nên giữ`** (`keep`), never auto-promote an item to **`An toàn`** (`safe`).
 - **Safe Deletion Modal:** Automated systems (`rule`, `tiny_ml`, `spark_ai`) can **never** delete files. Defaults to **Chuyển vào Thùng rác (Recycle Bin — An toàn)**; **Permanent Delete** requires checking an explicit confirmation checkbox first. Displays a warning when selected items include `Xem xét` or `Nên giữ` risk levels.
 
-#### `Cài đặt & Nhật ký [N]` (Settings, Tiny-ML, Approvals & Audit)
-Two clean sub-tabs tucked at the bottom of the sidebar:
-- **`Cài đặt`:** 4 everyday controls (RAM thresholds with **`[Tự cân chỉnh theo cấu hình máy]`**, Thermal Warn & Auto-Stop AI, AI Auto-Idle / Battery, Mini Bar auto-hide), the **`Gaming OSD & FPS (Tùy biến kiểu MSI Afterburner)`** card (auto-switch toggle, 3 presets, layout/corner/graph selectors, 0–90% opacity slider, 10s live preview, 4-column metric checklist, drag unlock, Reset Avg, and 1-click ETW permission button when needed), the compact **`Quyền chạy nền & Gỡ cài đặt`** card (toggle Auto-Start, 1-time Admin Helper, and **`Gỡ cài đặt`** confirmation modal with optional `purge_data`), a compact 1-row Tiny-ML status strip with **`[Huấn luyện lại theo thói quen]`**, plus collapsed **`Nâng cao (Chuyên gia)`** (technical sliders/polling/hysteresis/Flex-RAM) and collapsed **`Hồ sơ ứng dụng đã học`** sections.
+#### `Cài đặt & Nhật ký [N]` (Modular Settings Hub, Tiny-ML, Approvals & Audit)
+Keeps the exact **2 top-level tabs** (`Cài đặt` and `Duyệt AI & Nhật ký [N]`) with no extra sub-tabs. Inside **`Cài đặt`**, controls are organized as a **2-column Modular Settings Hub**: the left list selects a module and the right pane renders only the active module.
+
+- **`Cài đặt` (6 modules):**
+  1. **`Hệ thống & Ngưỡng`** (`general`): `Tự cân chỉnh` / `Lưu cài đặt` / `Tải lại` action bar, RAM warn/critical thresholds, thermal warn and auto-stop AI, AI idle/battery rules.
+  2. **`Gaming OSD (MSI)`** (`osd`): enable toggle, `Xem trước trực tiếp (30s)`, drag unlock, Reset Avg, 1-click ETW permission button (when needed), 4 presets, 4-column metric checklist (FPS incl. `0.1% Low`, GPU, CPU, System), 4 layouts (`card`, `msi`, `strip`, `minimal`), 4 themes (`modern`, `msi_classic`, `neon`, `mono`), corner/scale (`85–140%`)/opacity (`0–90%`)/border/graph height (`24/34/48 px`)/refresh (`2/4/8 Hz`), and auto-morph settings (`exit_delay_sec` `1–8s`, `auto_reset_gaming_mode_on_exit`). Every change saves and applies live.
+  3. **`Mini Hardware Bar`** (`mini_bar`): show/hide toggle (`Ctrl+Alt+H`), 4-edge quick dock buttons (`Trên`, `Dưới`, `Trái (Dọc)`, `Phải (Dọc)` via `set_hud_dock`), fullscreen auto-hide, Flex RAM Dual/Single-Ch toggle and threshold, and global hotkey reference table.
+  4. **`Tự động hóa & Tiny-ML`** (`automation`): Tiny-ML status, `Huấn luyện lại theo thói quen`, and learned `Hồ sơ ứng dụng đã học` table (Pin/Unpin).
+  5. **`Quyền & Gỡ cài đặt`** (`permissions`): Auto-Start toggle, 1-time Admin Helper status/button, button to re-open the permissions dialog, and `Gỡ cài đặt...` modal (optional `purge_data`).
+  6. **`Nâng cao`** (`advanced`): `SELF_SHED` thresholds, `thermal_sustain_sec`, `bg_trim_min_mb`, `wake_ai` limits, `proposal_timeout_sec`, polling intervals, and Tiny-ML memory/latency details.
 - **`Duyệt AI & Nhật ký`:** Full queue of **Tier-2 Pending Proposals** (reasoning, category, confidence, countdown, `[Duyệt]` / `[Từ chối]`) and the complete **Audit Log** (`logs/audit.jsonl`) with one-click **Rollback** for reversible actions.
 
 ---

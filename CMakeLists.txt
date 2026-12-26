@@ -54,6 +54,7 @@ target_link_libraries(cl_core PUBLIC cl_common advapi32 bcrypt dxgi ole32 pdh po
 #   ControlLocal.exe --ui [--tab=..] -> Full DX11 + Dear ImGui Dashboard on iGPU (exits completely on close)
 #   ControlLocal.exe --elevated ...  -> Least-privilege Scheduled Task helper (runs 1 allowlisted command & exits)
 file(GLOB UI_PANEL_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/panels/*.cpp")
+file(GLOB UI_SETTINGS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/settings/*.cpp")
 add_executable(ControlLocal WIN32
     src/main_app.cpp
     src/common/setup_uninstall.cpp
@@ -63,6 +64,7 @@ add_executable(ControlLocal WIN32
     src/elevated/main_elevated.cpp
     src/ui/main_ui.cpp
     ${UI_PANEL_SOURCES}
+    ${UI_SETTINGS_SOURCES}
     third_party/imgui/imgui.cpp
     third_party/imgui/imgui_draw.cpp
     third_party/imgui/imgui_tables.cpp

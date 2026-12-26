@@ -484,6 +484,23 @@ private:
                 push_toast(vis ? "Đã hiện Mini Hardware Bar" : "Đã ẩn Mini Hardware Bar", true);
                 return;
             }
+            if (c.cmd == "set_hud_dock") {
+                std::string edge = data.value("hud_dock_edge", c.payload.value("edge", "top"));
+                {
+                    std::lock_guard<std::mutex> lk(data_mtx_);
+                    if (auto it = data.find("rules"); it != data.end() && it->is_object()) {
+                        it->get_to(data_.rules);
+                    } else {
+                        data_.rules.hud_dock_edge = edge;
+                        data_.rules.hud_pos_x = -1;
+                        data_.rules.hud_pos_y = -1;
+                    }
+                    ++data_.rules_sync_version;
+                    publish_locked();
+                }
+                push_toast("Đã ghim Mini Bar: " + edge, true, 2000);
+                return;
+            }
             if (c.cmd == "toggle_fps_overlay") {
                 bool vis = data.value("fps_osd_visible", false);
                 {
@@ -717,7 +734,7 @@ void render_panel_apps(UiState& state, const UiSnapshotData& snap);
 void render_startup_subtab(UiState& state, const UiSnapshotData& snap);
 void render_panel_hardware_ai(UiState& state, const UiSnapshotData& snap);
 void render_panel_storage(UiState& state, const UiSnapshotData& snap);
-void render_panel_settings(UiState& state, const UiSnapshotData& snap, int& subtab_req);
+void render_panel_settings(UiState& state, const UiSnapshotData& snap, int& subtab_req, std::string& settings_section_req);
 void render_approvals_subtab(UiState& state, const UiSnapshotData& snap);
 
 } // namespace cl::ui

@@ -49,7 +49,7 @@ constexpr std::array<std::string_view, 17> kShellStems = {
     "msedgewebview2"
 };
 
-constexpr std::array<std::string_view, 29> kExcludedNonGameStems = {
+constexpr auto kExcludedNonGameStems = std::to_array<std::string_view>({
     "chrome",
     "msedge",
     "firefox",
@@ -78,8 +78,31 @@ constexpr std::array<std::string_view, 29> kExcludedNonGameStems = {
     "windowsterminal",
     "winword",
     "excel",
-    "powerpnt"
-};
+    "powerpnt",
+    "steam",
+    "steamwebhelper",
+    "epicgameslauncher",
+    "riotclientux",
+    "riotclientservices",
+    "battle.net",
+    "ubisoftconnect",
+    "eadesktop",
+    "goggalaxy",
+    "antigravity",
+    "notepad",
+    "calc",
+    "mspaint",
+    "snippingtool",
+    "obs64",
+    "zalo",
+    "telegram",
+    "slack",
+    "teams",
+    "ms-teams",
+    "notion",
+    "obsidian",
+    "postman"
+});
 
 } // namespace
 
@@ -308,8 +331,8 @@ double FpsMetricsEngine::compute_instant_fps_locked() const {
     return (static_cast<double>(count) * 1000.0) / sum_dt_ms;
 }
 
-double FpsMetricsEngine::compute_low_1pct_fps_locked() const {
-    if (sample_count_ < kMinFramesForLow1Pct) return 0.0;
+double FpsMetricsEngine::compute_low_pct_fps_locked(size_t min_frames, size_t divisor) const {
+    if (sample_count_ < min_frames || divisor == 0) return 0.0;
 
     std::vector<double> scratch;
     scratch.reserve(sample_count_);
@@ -318,7 +341,7 @@ double FpsMetricsEngine::compute_low_1pct_fps_locked() const {
         scratch.push_back(samples_[idx].dt_ms);
     }
 
-    size_t k = std::max<size_t>(1, scratch.size() / 100);
+    size_t k = std::max<size_t>(1, scratch.size() / divisor);
     std::nth_element(scratch.begin(), scratch.begin() + static_cast<std::ptrdiff_t>(k),
                      scratch.end(), std::greater<double>{});
 
@@ -345,7 +368,8 @@ FpsTelemetry FpsMetricsEngine::snapshot(int64_t now_ms) const {
     out.avg_fps = total_active_ms_ > 0.0
         ? (static_cast<double>(total_frames_) * 1000.0) / total_active_ms_
         : 0.0;
-    out.low_1pct_fps = compute_low_1pct_fps_locked();
+    out.low_1pct_fps = compute_low_pct_fps_locked(kMinFramesForLow1Pct, 100);
+    out.low_01pct_fps = compute_low_pct_fps_locked(kMinFramesForLow01Pct, 1000);
 
     out.graph_frametimes_ms.reserve(bucket_count_);
     out.graph_fps.reserve(bucket_count_);
@@ -364,14 +388,17 @@ bool GameActivityDetector::is_excluded_non_game(std::string_view exe_name_lower)
 }
 
 bool GameActivityDetector::update(const GameDetectInput& in) {
+    exited_process_ = false;
     bool excluded = is_excluded_non_game(in.fg_name);
     bool profile_game = (in.fg_category == "game" || in.fg_category == "creative_gpu");
     bool nvml_3d = in.nvml_available && in.fg_vram_mb >= 120.0 &&
                    (in.is_fullscreen || in.rtx_gpu_util_pct >= 20.0);
     bool high_perf_fs = (in.fg_gpu_pref == 2 && in.is_fullscreen);
     bool igpu_fs = (!in.nvml_available && (in.is_fullscreen || in.is_exclusive_fullscreen));
-    bool raw_match = !excluded && (in.mode == OperatingMode::Gaming || profile_game ||
-                                   nvml_3d || high_perf_fs || igpu_fs || in.etw_fg_active);
+    bool real_3d_signal = profile_game || nvml_3d || high_perf_fs || igpu_fs || in.etw_fg_active;
+    // Empty foreground (desktop/taskbar) and non-3D launchers never count as an active game,
+    // even when OperatingMode::Gaming is forced.
+    bool raw_match = !in.fg_name.empty() && !excluded && real_3d_signal;
 
     if (raw_match) {
         has_false_since_ = false;
@@ -387,15 +414,28 @@ bool GameActivityDetector::update(const GameDetectInput& in) {
                 has_true_since_ = false;
             }
         }
+        if (in_game_ && in.fg_pid != 0) {
+            tracked_game_pid_ = in.fg_pid;
+        }
     } else {
         has_true_since_ = false;
         if (in_game_) {
-            if (!has_false_since_) {
-                has_false_since_ = true;
-                false_since_ms_ = in.now_ms;
-            } else if (in.now_ms - false_since_ms_ >= kExitSustainMs) {
+            // Exit immediately when the tracked game process itself has terminated.
+            if (tracked_game_pid_ != 0 && !in.tracked_game_alive) {
                 in_game_ = false;
+                tracked_game_pid_ = 0;
                 has_false_since_ = false;
+                exited_process_ = true;
+            } else {
+                int64_t sustain_ms = std::clamp(in.exit_sustain_ms, kMinExitSustainMs, kMaxExitSustainMs);
+                if (!has_false_since_) {
+                    has_false_since_ = true;
+                    false_since_ms_ = in.now_ms;
+                } else if (in.now_ms - false_since_ms_ >= sustain_ms) {
+                    in_game_ = false;
+                    tracked_game_pid_ = 0;
+                    has_false_since_ = false;
+                }
             }
         }
     }
@@ -406,8 +446,18 @@ bool GameActivityDetector::in_game() const {
     return in_game_;
 }
 
+uint32_t GameActivityDetector::tracked_game_pid() const {
+    return tracked_game_pid_;
+}
+
+bool GameActivityDetector::last_update_exited_process() const {
+    return exited_process_;
+}
+
 void GameActivityDetector::reset() {
     in_game_ = false;
+    exited_process_ = false;
+    tracked_game_pid_ = 0;
     has_true_since_ = false;
     has_false_since_ = false;
     true_since_ms_ = 0;

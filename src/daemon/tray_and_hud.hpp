@@ -50,6 +50,7 @@ struct TrayCallbacks {
     std::function<void()> on_toggle_bg_pause;
     std::function<void()> on_open_ui;
     std::function<void()> on_open_approvals;
+    std::function<void()> on_open_osd_settings;
     std::function<void()> on_start_game_mode;
     std::function<void()> on_start_ai_mode;
     std::function<void(const std::string& edge, int x, int y)> on_hud_dock_changed;
@@ -82,6 +83,7 @@ public:
               int initial_y = -1);
     void update_state(const HudState& state);
     void set_hud_visible(bool visible);
+    void set_dock_edge(const std::string& edge);
     void toggle_hud();
     bool is_hud_visible() const;
     void show_notification(const std::string& title, const std::string& text);

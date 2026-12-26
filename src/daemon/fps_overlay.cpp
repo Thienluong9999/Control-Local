@@ -23,7 +23,6 @@ namespace {
 
 constexpr wchar_t kFpsHudClass[] = L"ControlLocalFpsHud";
 constexpr UINT_PTR kTimerRefresh = 4001;
-constexpr UINT kRefreshIntervalMs = 250;
 constexpr int kScreenMarginPx = 10;
 
 struct Rgba {
@@ -32,6 +31,103 @@ struct Rgba {
     uint8_t b = 255;
     uint8_t a = 255;
 };
+
+struct ThemePalette {
+    Rgba bg_top;
+    Rgba bg_bot;
+    Rgba border;
+    Rgba label_gpu;
+    Rgba label_cpu;
+    Rgba label_ram;
+    Rgba label_sys;
+    Rgba label_fps;
+    Rgba fps_high;
+    Rgba fps_mid;
+    Rgba fps_low;
+    Rgba ft_fast;
+    Rgba ft_mid;
+    Rgba ft_slow;
+    Rgba val_primary;
+    Rgba val_muted;
+    Rgba accent;
+    Rgba warn;
+    Rgba hot;
+    Rgba separator;
+};
+
+const ThemePalette& theme_palette(const std::string& theme) {
+    static const ThemePalette kModern{
+        {18, 24, 34, 255}, {11, 15, 22, 255}, {255, 255, 255, 36},
+        {196, 181, 253, 255}, {125, 211, 252, 255}, {134, 239, 172, 255},
+        {251, 191, 36, 255}, {168, 182, 200, 255},
+        {74, 222, 128, 255}, {250, 204, 21, 255}, {248, 113, 113, 255},
+        {56, 189, 248, 255}, {250, 204, 21, 255}, {248, 113, 113, 255},
+        {226, 232, 240, 255}, {148, 163, 184, 255}, {56, 189, 248, 255},
+        {250, 204, 21, 255}, {248, 113, 113, 255}, {148, 163, 184, 130}
+    };
+    static const ThemePalette kMsiClassic{
+        {16, 14, 12, 255}, {9, 8, 7, 255}, {255, 136, 0, 82},
+        {255, 128, 0, 255}, {255, 128, 0, 255}, {255, 128, 0, 255},
+        {255, 128, 0, 255}, {255, 128, 0, 255},
+        {255, 224, 64, 255}, {255, 176, 40, 255}, {255, 80, 64, 255},
+        {134, 239, 100, 255}, {255, 200, 48, 255}, {255, 80, 64, 255},
+        {255, 240, 180, 255}, {220, 175, 115, 255}, {255, 140, 0, 255},
+        {255, 210, 48, 255}, {255, 80, 64, 255}, {255, 140, 0, 140}
+    };
+    static const ThemePalette kNeon{
+        {12, 16, 30, 255}, {18, 10, 28, 255}, {34, 211, 238, 92},
+        {192, 132, 252, 255}, {34, 211, 238, 255}, {52, 211, 153, 255},
+        {244, 114, 182, 255}, {34, 211, 238, 255},
+        {52, 211, 153, 255}, {250, 204, 21, 255}, {251, 113, 133, 255},
+        {34, 211, 238, 255}, {192, 132, 252, 255}, {251, 113, 133, 255},
+        {240, 249, 255, 255}, {165, 180, 252, 255}, {34, 211, 238, 255},
+        {250, 204, 21, 255}, {251, 113, 133, 255}, {192, 132, 252, 130}
+    };
+    static const ThemePalette kMono{
+        {18, 18, 20, 255}, {10, 10, 12, 255}, {255, 255, 255, 56},
+        {212, 212, 216, 255}, {212, 212, 216, 255}, {212, 212, 216, 255},
+        {212, 212, 216, 255}, {212, 212, 216, 255},
+        {250, 250, 250, 255}, {212, 212, 216, 255}, {161, 161, 170, 255},
+        {244, 244, 245, 255}, {212, 212, 216, 255}, {161, 161, 170, 255},
+        {250, 250, 250, 255}, {161, 161, 170, 255}, {228, 228, 231, 255},
+        {228, 228, 231, 255}, {255, 255, 255, 255}, {161, 161, 170, 120}
+    };
+    if (theme == "msi_classic") return kMsiClassic;
+    if (theme == "neon") return kNeon;
+    if (theme == "mono") return kMono;
+    return kModern;
+}
+
+unsigned int effective_dpi_for(unsigned int base_dpi, int scale_pct) {
+    int clamped = std::clamp(scale_pct, 85, 140);
+    return static_cast<unsigned int>(MulDiv(static_cast<int>(base_dpi), clamped, 100));
+}
+
+unsigned int refresh_interval_ms_for(int refresh_hz) {
+    if (refresh_hz >= 8) return 125u;
+    if (refresh_hz <= 2) return 500u;
+    return 250u;
+}
+
+int normalize_graph_height_px(int px) {
+    if (px <= 24) return 24;
+    if (px >= 48) return 48;
+    return 34;
+}
+
+int current_time_minute() {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    return static_cast<int>(st.wHour) * 60 + static_cast<int>(st.wMinute);
+}
+
+std::wstring format_local_time_hhmm() {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t buf[16]{};
+    swprintf_s(buf, L"%02u:%02u", st.wHour, st.wMinute);
+    return buf;
+}
 
 using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
 
@@ -149,28 +245,28 @@ float rounded_rect_sdf(float px, float py, float cx, float cy, float hx, float h
     return std::sqrt(ox * ox + oy * oy) + (std::min)((std::max)(dx, dy), 0.0f) - r;
 }
 
-Rgba fps_color(double fps) {
-    if (fps >= 60.0) return {74, 222, 128, 255};
-    if (fps >= 30.0) return {250, 204, 21, 255};
-    return {248, 113, 113, 255};
+Rgba fps_color(double fps, const ThemePalette& pal) {
+    if (fps >= 60.0) return pal.fps_high;
+    if (fps >= 30.0) return pal.fps_mid;
+    return pal.fps_low;
 }
 
-Rgba frametime_color(double ms) {
-    if (ms > 33.3) return {248, 113, 113, 255};
-    if (ms > 16.7) return {250, 204, 21, 255};
-    return {56, 189, 248, 255};
+Rgba frametime_color(double ms, const ThemePalette& pal) {
+    if (ms > 33.3) return pal.ft_slow;
+    if (ms > 16.7) return pal.ft_mid;
+    return pal.ft_fast;
 }
 
-Rgba temp_color(double temp_c, double warn_c) {
-    if (temp_c >= warn_c) return {248, 113, 113, 255};
-    if (temp_c >= warn_c - 8.0) return {250, 204, 21, 255};
-    return {226, 232, 240, 255};
+Rgba temp_color(double temp_c, double warn_c, const ThemePalette& pal) {
+    if (temp_c >= warn_c) return pal.hot;
+    if (temp_c >= warn_c - 8.0) return pal.warn;
+    return pal.val_primary;
 }
 
-Rgba ram_color_rgba(double used_gb, double warn_gb, double crit_gb) {
-    if (used_gb < warn_gb) return {74, 222, 128, 255};
-    if (used_gb < crit_gb) return {250, 204, 21, 255};
-    return {248, 113, 113, 255};
+Rgba ram_color_rgba(double used_gb, double warn_gb, double crit_gb, const ThemePalette& pal) {
+    if (used_gb < warn_gb) return pal.fps_high;
+    if (used_gb < crit_gb) return pal.warn;
+    return pal.hot;
 }
 
 std::wstring truncate_wide(const std::string& utf8, size_t max_chars) {
@@ -181,11 +277,16 @@ std::wstring truncate_wide(const std::string& utf8, size_t max_chars) {
 }
 
 bool has_any_gpu_metric(const OsdMetricsConfig& m) {
-    return m.show_gpu_util || m.show_gpu_temp || m.show_gpu_vram || m.show_gpu_power_clock;
+    return m.show_gpu_util || m.show_gpu_temp || m.show_gpu_vram ||
+           m.show_gpu_power || m.show_gpu_clock;
 }
 
 bool has_any_cpu_metric(const OsdMetricsConfig& m) {
     return m.show_cpu_util || m.show_cpu_temp || m.show_cpu_clock;
+}
+
+bool has_any_sys_metric(const OsdMetricsConfig& m) {
+    return m.show_battery || m.show_time;
 }
 
 size_t hash_graph(const std::vector<float>& ft, const std::vector<float>& fps) {
@@ -215,7 +316,7 @@ std::wstring build_gpu_line(const TelemetrySnapshot& t, const OsdMetricsConfig& 
         out += s;
     };
     if (!t.nvml_available && t.igpu_util_pct <= 0.0) {
-        return L"GPU N/A";
+        return L"N/A";
     }
     if (m.show_gpu_util) {
         double util = t.nvml_available ? t.rtx_gpu_util_pct : t.igpu_util_pct;
@@ -230,8 +331,12 @@ std::wstring build_gpu_line(const TelemetrySnapshot& t, const OsdMetricsConfig& 
         swprintf_s(buf, L"%.1f/%.1fG", t.rtx_vram_used_mb / 1024.0, t.rtx_vram_total_mb / 1024.0);
         append(buf);
     }
-    if (m.show_gpu_power_clock && t.nvml_available) {
-        swprintf_s(buf, L"%.0fW %uMHz", t.rtx_power_w, t.rtx_gpu_clock_mhz);
+    if (m.show_gpu_power && t.nvml_available) {
+        swprintf_s(buf, L"%.0fW", t.rtx_power_w);
+        append(buf);
+    }
+    if (m.show_gpu_clock && t.nvml_available) {
+        swprintf_s(buf, L"%uMHz", t.rtx_gpu_clock_mhz);
         append(buf);
     }
     if (out.empty()) return L"N/A";
@@ -269,6 +374,27 @@ std::wstring build_ram_line(const TelemetrySnapshot& t) {
     return buf;
 }
 
+std::wstring build_sys_line(const TelemetrySnapshot& t, const OsdMetricsConfig& m) {
+    std::wstring out;
+    auto append = [&](const std::wstring& s) {
+        if (!out.empty()) out += L"  ";
+        out += s;
+    };
+    if (m.show_battery) {
+        if (t.has_battery) {
+            wchar_t buf[32]{};
+            swprintf_s(buf, L"%s %d%%", t.on_battery ? L"BAT" : L"AC", std::clamp(t.battery_pct, 0, 100));
+            append(buf);
+        } else {
+            append(L"AC");
+        }
+    }
+    if (m.show_time) {
+        append(format_local_time_hhmm());
+    }
+    return out;
+}
+
 FpsTelemetry make_preview_sample(const FpsTelemetry& real_fps) {
     FpsTelemetry f;
     f.active = true;
@@ -282,6 +408,7 @@ FpsTelemetry make_preview_sample(const FpsTelemetry& real_fps) {
     f.raw_frametime_ms = 6.9;
     f.avg_fps = 138.0;
     f.low_1pct_fps = 112.0;
+    f.low_01pct_fps = 94.0;
 
     constexpr int kN = 64;
     f.graph_frametimes_ms.reserve(kN);
@@ -302,7 +429,7 @@ struct StripSegment {
     Rgba color;
 };
 
-std::vector<StripSegment> build_strip_segments(const FpsOverlayData& d, const FpsTelemetry& fps) {
+std::vector<StripSegment> build_strip_segments(const FpsOverlayData& d, const FpsTelemetry& fps, const ThemePalette& pal) {
     const auto& m = d.osd.metrics;
     const auto& t = d.telemetry;
     std::vector<StripSegment> segs;
@@ -312,47 +439,133 @@ std::vector<StripSegment> build_strip_segments(const FpsOverlayData& d, const Fp
     if (m.show_fps) {
         if (has_fps_val) swprintf_s(buf, L"%.0f FPS", fps.fps);
         else wcscpy_s(buf, L"-- FPS");
-        segs.push_back({buf, has_fps_val ? fps_color(fps.fps) : Rgba{148, 163, 184, 255}});
+        segs.push_back({buf, has_fps_val ? fps_color(fps.fps, pal) : pal.val_muted});
     }
     if (m.show_frametime) {
         if (has_fps_val) swprintf_s(buf, L"%.1f ms", fps.frametime_ms);
         else wcscpy_s(buf, L"-- ms");
-        segs.push_back({buf, has_fps_val ? frametime_color(fps.frametime_ms) : Rgba{148, 163, 184, 255}});
+        segs.push_back({buf, has_fps_val ? frametime_color(fps.frametime_ms, pal) : pal.val_muted});
     }
     if (m.show_avg_fps) {
         if (has_fps_val) swprintf_s(buf, L"AVG %.0f", fps.avg_fps);
         else wcscpy_s(buf, L"AVG --");
-        segs.push_back({buf, {226, 232, 240, 255}});
+        segs.push_back({buf, pal.val_primary});
     }
     if (m.show_low_1pct) {
         if (has_fps_val && fps.low_1pct_fps > 0.1) swprintf_s(buf, L"1%% %.0f", fps.low_1pct_fps);
         else wcscpy_s(buf, L"1%% --");
-        segs.push_back({buf, {203, 213, 225, 255}});
+        segs.push_back({buf, pal.val_primary});
+    }
+    if (m.show_low_01pct) {
+        if (has_fps_val && fps.low_01pct_fps > 0.1) swprintf_s(buf, L"0.1%% %.0f", fps.low_01pct_fps);
+        else wcscpy_s(buf, L"0.1%% --");
+        segs.push_back({buf, pal.val_muted});
     }
     if (m.show_api_and_app && !fps.api_tag.empty()) {
-        segs.push_back({win::utf8_to_wide(fps.api_tag), {125, 211, 252, 255}});
+        segs.push_back({win::utf8_to_wide(fps.api_tag), pal.accent});
     }
     if (has_any_gpu_metric(m)) {
         std::wstring gs = L"GPU " + build_gpu_line(t, m);
         Rgba gc = (t.nvml_available && m.show_gpu_temp)
-                      ? temp_color(t.rtx_temp_c, d.thermal_warn_c)
-                      : Rgba{196, 181, 253, 255};
+                      ? temp_color(t.rtx_temp_c, d.thermal_warn_c, pal)
+                      : pal.label_gpu;
         segs.push_back({std::move(gs), gc});
     }
     if (has_any_cpu_metric(m)) {
         std::wstring cs = L"CPU " + build_cpu_line(t, m);
         Rgba cc = (t.cpu_temp_available && m.show_cpu_temp)
-                      ? temp_color(t.cpu_temp_c, 85.0)
-                      : Rgba{226, 232, 240, 255};
+                      ? temp_color(t.cpu_temp_c, 85.0, pal)
+                      : pal.val_primary;
         segs.push_back({std::move(cs), cc});
     }
     if (m.show_ram) {
-        segs.push_back({L"RAM " + build_ram_line(t), ram_color_rgba(t.ram_used_gb, d.ram_warn_gb, d.ram_critical_gb)});
+        segs.push_back({L"RAM " + build_ram_line(t), ram_color_rgba(t.ram_used_gb, d.ram_warn_gb, d.ram_critical_gb, pal)});
+    }
+    if (has_any_sys_metric(m)) {
+        segs.push_back({build_sys_line(t, m), pal.val_primary});
     }
     if (segs.empty()) {
-        segs.push_back({L"OSD", {148, 163, 184, 255}});
+        segs.push_back({L"OSD", pal.val_muted});
     }
     return segs;
+}
+
+struct MsiTableRow {
+    std::wstring label;
+    Rgba label_color;
+    std::vector<StripSegment> values;
+};
+
+std::vector<MsiTableRow> build_msi_rows(const FpsOverlayData& d, const FpsTelemetry& fps, const ThemePalette& pal) {
+    const auto& m = d.osd.metrics;
+    const auto& t = d.telemetry;
+    std::vector<MsiTableRow> rows;
+    bool has_fps_val = fps.active || d.preview_mode;
+    wchar_t buf[64]{};
+
+    if (has_any_gpu_metric(m)) {
+        Rgba vc = (t.nvml_available && m.show_gpu_temp)
+                      ? temp_color(t.rtx_temp_c, d.thermal_warn_c, pal)
+                      : pal.val_primary;
+        rows.push_back({L"GPU", pal.label_gpu, {{build_gpu_line(t, m), vc}}});
+    }
+    if (has_any_cpu_metric(m)) {
+        Rgba vc = (t.cpu_temp_available && m.show_cpu_temp)
+                      ? temp_color(t.cpu_temp_c, 85.0, pal)
+                      : pal.val_primary;
+        rows.push_back({L"CPU", pal.label_cpu, {{build_cpu_line(t, m), vc}}});
+    }
+    if (m.show_ram) {
+        Rgba vc = ram_color_rgba(t.ram_used_gb, d.ram_warn_gb, d.ram_critical_gb, pal);
+        rows.push_back({L"RAM", pal.label_ram, {{build_ram_line(t), vc}}});
+    }
+    if (has_any_sys_metric(m)) {
+        rows.push_back({L"SYS", pal.label_sys, {{build_sys_line(t, m), pal.val_primary}}});
+    }
+
+    if (m.show_fps || m.show_frametime || (m.show_api_and_app && !fps.api_tag.empty())) {
+        std::wstring api_lbl = (m.show_api_and_app && !fps.api_tag.empty())
+                                   ? win::utf8_to_wide(fps.api_tag)
+                                   : std::wstring(L"FPS");
+        std::vector<StripSegment> vals;
+        if (m.show_fps) {
+            if (has_fps_val) swprintf_s(buf, L"%.0f FPS", fps.fps);
+            else wcscpy_s(buf, L"-- FPS");
+            vals.push_back({buf, has_fps_val ? fps_color(fps.fps, pal) : pal.val_muted});
+        }
+        if (m.show_frametime) {
+            if (has_fps_val) swprintf_s(buf, L"%.1f ms", fps.frametime_ms);
+            else wcscpy_s(buf, L"-- ms");
+            vals.push_back({buf, has_fps_val ? frametime_color(fps.frametime_ms, pal) : pal.val_muted});
+        }
+        if (vals.empty() && m.show_api_and_app && !fps.target_name.empty()) {
+            vals.push_back({truncate_wide(fps.target_name, 16), pal.val_primary});
+        }
+        if (!vals.empty()) {
+            rows.push_back({std::move(api_lbl), pal.label_fps, std::move(vals)});
+        }
+    }
+
+    if (m.show_avg_fps || m.show_low_1pct || m.show_low_01pct) {
+        std::vector<StripSegment> vals;
+        if (m.show_avg_fps) {
+            if (has_fps_val) swprintf_s(buf, L"%.0f", fps.avg_fps);
+            else wcscpy_s(buf, L"--");
+            vals.push_back({buf, pal.val_primary});
+        }
+        if (m.show_low_1pct) {
+            if (has_fps_val && fps.low_1pct_fps > 0.1) swprintf_s(buf, L"1%% %.0f", fps.low_1pct_fps);
+            else wcscpy_s(buf, L"1%% --");
+            vals.push_back({buf, pal.val_primary});
+        }
+        if (m.show_low_01pct) {
+            if (has_fps_val && fps.low_01pct_fps > 0.1) swprintf_s(buf, L"0.1%% %.0f", fps.low_01pct_fps);
+            else wcscpy_s(buf, L"0.1%% --");
+            vals.push_back({buf, pal.val_muted});
+        }
+        rows.push_back({L"AVG", pal.label_fps, std::move(vals)});
+    }
+    return rows;
 }
 
 } // namespace
@@ -509,15 +722,22 @@ void FpsOverlay::apply_click_through_style(bool click_through) {
     }
 }
 
-void FpsOverlay::set_timer_active(bool active) {
+void FpsOverlay::set_timer_active(bool active, unsigned int interval_ms) {
     HWND hw = static_cast<HWND>(hwnd_);
-    if (!hw || timer_active_ == active) return;
-    if (active) {
-        SetTimer(hw, kTimerRefresh, kRefreshIntervalMs, nullptr);
-    } else {
-        KillTimer(hw, kTimerRefresh);
+    if (!hw) return;
+    if (!active) {
+        if (timer_active_) {
+            KillTimer(hw, kTimerRefresh);
+            timer_active_ = false;
+            timer_interval_ms_ = 0;
+        }
+        return;
     }
-    timer_active_ = active;
+    if (!timer_active_ || timer_interval_ms_ != interval_ms) {
+        SetTimer(hw, kTimerRefresh, interval_ms, nullptr);
+        timer_active_ = true;
+        timer_interval_ms_ = interval_ms;
+    }
 }
 
 void FpsOverlay::set_drag_unlocked(bool unlocked) {
@@ -549,7 +769,9 @@ void FpsOverlay::update(const FpsOverlayData& data) {
     bool pos_changed = (data_.osd.corner != data.osd.corner) ||
                        (data_.osd.custom_x != data.osd.custom_x) ||
                        (data_.osd.custom_y != data.osd.custom_y) ||
-                       (data_.osd.layout != data.osd.layout);
+                       (data_.osd.layout != data.osd.layout) ||
+                       (data_.osd.scale_pct != data.osd.scale_pct) ||
+                       (data_.osd.graph_height_px != data.osd.graph_height_px);
     data_ = data;
     if (drag_unlocked_ != data.drag_unlocked) {
         drag_unlocked_ = data.drag_unlocked;
@@ -563,7 +785,7 @@ void FpsOverlay::update(const FpsOverlayData& data) {
 
     bool was_hidden = !visible_;
     visible_ = true;
-    set_timer_active(true);
+    set_timer_active(true, refresh_interval_ms_for(data_.osd.refresh_hz));
     if (was_hidden) {
         has_paint_key_ = false;
         render_and_present(true);
@@ -595,6 +817,7 @@ FpsOverlay::PaintKey FpsOverlay::compute_paint_key(const FpsOverlayData& d, cons
     k.ft_tenths = static_cast<int>(std::llround(fps.frametime_ms * 10.0));
     k.avg_int = static_cast<int>(std::llround(fps.avg_fps));
     k.low1_int = static_cast<int>(std::llround(fps.low_1pct_fps));
+    k.low01_int = static_cast<int>(std::llround(fps.low_01pct_fps));
     k.graph_hash = d.osd.metrics.show_graph ? hash_graph(fps.graph_frametimes_ms, fps.graph_fps) : 0;
 
     const auto& t = d.telemetry;
@@ -622,6 +845,14 @@ FpsOverlay::PaintKey FpsOverlay::compute_paint_key(const FpsOverlayData& d, cons
         if (t.ram_used_gb < d.ram_warn_gb) k.ram_color_bucket = 0;
         else if (t.ram_used_gb < d.ram_critical_gb) k.ram_color_bucket = 1;
         else k.ram_color_bucket = 2;
+    }
+    if (m.show_battery) {
+        k.has_battery = t.has_battery;
+        k.on_battery = t.on_battery;
+        k.battery_pct = t.battery_pct;
+    }
+    if (m.show_time) {
+        k.time_minute = current_time_minute();
     }
     k.osd = d.osd;
     k.dpi = dpi;
@@ -719,22 +950,24 @@ void FpsOverlay::draw_pill_bg(int x, int y, int pw, int ph, uint8_t r, uint8_t g
 }
 
 void FpsOverlay::draw_rounded_bg(int w, int h, float radius, uint8_t bg_alpha, bool unlocked_border,
-                                 uint8_t border_alpha, bool minimal_hint) {
-    if (bg_alpha == 0 && !unlocked_border && !minimal_hint) return;
+                                 bool show_border, const std::string& theme) {
+    if (bg_alpha == 0 && !unlocked_border) return;
+    const ThemePalette& pal = theme_palette(theme);
     float cx = w * 0.5f;
     float cy = h * 0.5f;
     float hx = w * 0.5f - 0.5f;
     float hy = h * 0.5f - 0.5f;
     float r = (std::min)(radius, (std::min)(hx, hy));
 
-    Rgba bd = unlocked_border ? Rgba{34, 211, 238, 240} : Rgba{255, 255, 255, border_alpha};
+    Rgba bd = unlocked_border ? Rgba{34, 211, 238, 240}
+                              : (show_border && bg_alpha > 0 ? pal.border : Rgba{0, 0, 0, 0});
     uint8_t eff_bg_a = (unlocked_border && bg_alpha < 64) ? 64 : bg_alpha;
 
     for (int py = 0; py < h; ++py) {
         float t = (h > 1) ? (static_cast<float>(py) / (h - 1)) : 0.0f;
-        uint8_t gr = static_cast<uint8_t>(std::lround(18.0f * (1.0f - t) + 11.0f * t));
-        uint8_t gg = static_cast<uint8_t>(std::lround(24.0f * (1.0f - t) + 15.0f * t));
-        uint8_t gb = static_cast<uint8_t>(std::lround(34.0f * (1.0f - t) + 22.0f * t));
+        uint8_t gr = static_cast<uint8_t>(std::lround(pal.bg_top.r * (1.0f - t) + pal.bg_bot.r * t));
+        uint8_t gg = static_cast<uint8_t>(std::lround(pal.bg_top.g * (1.0f - t) + pal.bg_bot.g * t));
+        uint8_t gb = static_cast<uint8_t>(std::lround(pal.bg_top.b * (1.0f - t) + pal.bg_bot.b * t));
 
         uint32_t* row = dib_bits_ + py * w;
         for (int px = 0; px < w; ++px) {
@@ -757,14 +990,15 @@ void FpsOverlay::draw_rounded_bg(int w, int h, float radius, uint8_t bg_alpha, b
 }
 
 void FpsOverlay::draw_graph(int gx, int gy, int gw, int gh, const FpsTelemetry& fps,
-                            const std::string& graph_mode, bool show_ref_labels, bool strong_shadow, unsigned int dpi) {
+                            const std::string& graph_mode, const std::string& theme,
+                            bool show_ref_labels, bool strong_shadow, unsigned int dpi) {
     if (gw < 16 || gh < 12) return;
+    const ThemePalette& pal = theme_palette(theme);
     bool is_fps = (graph_mode == "fps");
     const auto& src = is_fps ? fps.graph_fps : fps.graph_frametimes_ms;
 
-    // Subtle track frame when card background is visible
     if (!strong_shadow) {
-        draw_pill_bg(gx, gy, gw, gh, 8, 12, 18, 72, 255, 255, 255, 18);
+        draw_pill_bg(gx, gy, gw, gh, 8, 12, 18, 72, pal.border.r, pal.border.g, pal.border.b, 24);
     }
 
     float max_val = is_fps ? 120.0f : 33.3f;
@@ -790,18 +1024,20 @@ void FpsOverlay::draw_graph(int gx, int gy, int gw, int gh, const FpsTelemetry& 
     };
 
     if (is_fps) {
-        if (max_val >= 60.0f) draw_dashed_h(val_to_y(60.0f), {74, 222, 128, 70});
-        if (max_val >= 120.0f) draw_dashed_h(val_to_y(120.0f), {148, 163, 184, 58});
+        if (max_val >= 60.0f) draw_dashed_h(val_to_y(60.0f), {pal.fps_high.r, pal.fps_high.g, pal.fps_high.b, 70});
+        if (max_val >= 120.0f) draw_dashed_h(val_to_y(120.0f), {pal.val_muted.r, pal.val_muted.g, pal.val_muted.b, 58});
         if (show_ref_labels) {
             draw_text_aa(gx + gw - s_px(24, dpi), static_cast<int>(val_to_y(60.0f)) - s_px(10, dpi),
-                         s_px(24, dpi), s_px(12, dpi), L"60", font_xs_, 148, 163, 184, 180, strong_shadow, DT_RIGHT);
+                         s_px(24, dpi), s_px(12, dpi), L"60", font_xs_,
+                         pal.val_muted.r, pal.val_muted.g, pal.val_muted.b, 180, strong_shadow, DT_RIGHT);
         }
     } else {
-        draw_dashed_h(val_to_y(8.3f), {56, 189, 248, 62});
-        draw_dashed_h(val_to_y(16.7f), {250, 204, 21, 80});
+        draw_dashed_h(val_to_y(8.3f), {pal.ft_fast.r, pal.ft_fast.g, pal.ft_fast.b, 62});
+        draw_dashed_h(val_to_y(16.7f), {pal.ft_mid.r, pal.ft_mid.g, pal.ft_mid.b, 80});
         if (show_ref_labels) {
             draw_text_aa(gx + gw - s_px(38, dpi), static_cast<int>(val_to_y(16.7f)) - s_px(11, dpi),
-                         s_px(36, dpi), s_px(12, dpi), L"16.7ms", font_xs_, 250, 204, 21, 185, strong_shadow, DT_RIGHT);
+                         s_px(36, dpi), s_px(12, dpi), L"16.7ms", font_xs_,
+                         pal.ft_mid.r, pal.ft_mid.g, pal.ft_mid.b, 185, strong_shadow, DT_RIGHT);
         }
     }
 
@@ -809,7 +1045,7 @@ void FpsOverlay::draw_graph(int gx, int gy, int gw, int gh, const FpsTelemetry& 
         if (show_ref_labels) {
             draw_text_aa(gx, gy + (gh - s_px(12, dpi)) / 2, gw, s_px(14, dpi),
                          fps.needs_etw_permission ? L"ETW permission needed" : L"Waiting for frames\u2026",
-                         font_xs_, 148, 163, 184, 190, strong_shadow, DT_CENTER | DT_VCENTER);
+                         font_xs_, pal.val_muted.r, pal.val_muted.g, pal.val_muted.b, 190, strong_shadow, DT_CENTER | DT_VCENTER);
         }
         return;
     }
@@ -820,7 +1056,6 @@ void FpsOverlay::draw_graph(int gx, int gy, int gw, int gh, const FpsTelemetry& 
         return gx + 2 + (static_cast<float>(i) * inner_w) / (count - 1);
     };
 
-    // Soft vertical gradient fill below curve
     for (int col = 0; col <= inner_w; ++col) {
         int px = gx + 2 + col;
         float fidx = (static_cast<float>(col) * (count - 1)) / (std::max)(1, inner_w);
@@ -829,7 +1064,7 @@ void FpsOverlay::draw_graph(int gx, int gy, int gw, int gh, const FpsTelemetry& 
         float frac = fidx - i0;
         float val = src[i0] * (1.0f - frac) + src[i1] * frac;
         int cy = static_cast<int>(std::lround(val_to_y(val)));
-        Rgba sc = is_fps ? fps_color(val) : frametime_color(val);
+        Rgba sc = is_fps ? fps_color(val, pal) : frametime_color(val, pal);
         int span = (std::max)(1, (gy + gh - 2) - cy);
         for (int py = cy; py < gy + gh - 1; ++py) {
             if (py < gy + 1 || py >= dib_h_) continue;
@@ -845,7 +1080,7 @@ void FpsOverlay::draw_graph(int gx, int gy, int gw, int gh, const FpsTelemetry& 
         float x1 = x_for_idx(i);
         float y1 = val_to_y(src[i]);
         float peak = is_fps ? (std::min)(src[i - 1], src[i]) : (std::max)(src[i - 1], src[i]);
-        Rgba sc = is_fps ? fps_color(peak) : frametime_color(peak);
+        Rgba sc = is_fps ? fps_color(peak, pal) : frametime_color(peak, pal);
         if (strong_shadow) {
             draw_wu_line(dib_bits_, dib_w_, dib_h_, x0, y0 + 1.0f, x1, y1 + 1.0f, {0, 0, 0, 175});
         }
@@ -858,21 +1093,22 @@ void FpsOverlay::measure_card(const FpsOverlayData& d, const FpsTelemetry& fps, 
     const auto& t = d.telemetry;
     int pad_x = s_px(10, dpi);
     int pad_y = s_px(7, dpi);
+    int graph_h = normalize_graph_height_px(d.osd.graph_height_px);
 
-    // Ensure scratch DC exists for font width measurement
     if (!scratch_dc_) ensure_dib(64, 64);
 
     int max_w = s_px(150, dpi);
     int total_h = pad_y * 2;
 
-    bool has_fps_row = m.show_fps || m.show_frametime || (m.show_api_and_app && !(m.show_avg_fps || m.show_low_1pct));
-    bool has_sec_row = m.show_avg_fps || m.show_low_1pct || (m.show_api_and_app && !fps.target_name.empty());
+    bool has_fps_row = m.show_fps || m.show_frametime || (m.show_api_and_app && !(m.show_avg_fps || m.show_low_1pct || m.show_low_01pct));
+    bool has_sec_row = m.show_avg_fps || m.show_low_1pct || m.show_low_01pct || (m.show_api_and_app && !fps.target_name.empty());
     bool has_gpu_row = has_any_gpu_metric(m);
     bool has_cpu_row = has_any_cpu_metric(m);
     bool has_ram_row = m.show_ram;
+    bool has_sys_row = has_any_sys_metric(m);
     bool has_graph_row = m.show_graph;
 
-    if (!has_fps_row && !has_sec_row && !has_gpu_row && !has_cpu_row && !has_ram_row && !has_graph_row) {
+    if (!has_fps_row && !has_sec_row && !has_gpu_row && !has_cpu_row && !has_ram_row && !has_sys_row && !has_graph_row) {
         out_w = s_px(156, dpi);
         out_h = s_px(32, dpi);
         return;
@@ -902,6 +1138,7 @@ void FpsOverlay::measure_card(const FpsOverlayData& d, const FpsTelemetry& fps, 
         int rw = 0;
         if (m.show_avg_fps) rw += measure_text_w(L"AVG 240", font_sm_) + s_px(10, dpi);
         if (m.show_low_1pct) rw += measure_text_w(L"1% 240", font_sm_) + s_px(10, dpi);
+        if (m.show_low_01pct) rw += measure_text_w(L"0.1% 240", font_sm_) + s_px(10, dpi);
         if (m.show_api_and_app && !fps.target_name.empty()) {
             rw += measure_text_w(truncate_wide(fps.target_name, 14).c_str(), font_xs_) + s_px(6, dpi);
         }
@@ -923,23 +1160,68 @@ void FpsOverlay::measure_card(const FpsOverlayData& d, const FpsTelemetry& fps, 
         max_w = (std::max)(max_w, measure_text_w(line.c_str(), font_sm_) + s_px(8, dpi));
         total_h += s_px(16, dpi);
     }
+    if (has_sys_row) {
+        std::wstring line = L"SYS  " + build_sys_line(t, m);
+        max_w = (std::max)(max_w, measure_text_w(line.c_str(), font_sm_) + s_px(8, dpi));
+        total_h += s_px(16, dpi);
+    }
     if (has_graph_row) {
         max_w = (std::max)(max_w, s_px(216, dpi));
-        total_h += s_px(36, dpi);
+        total_h += s_px(graph_h + 4, dpi);
     }
     if (drag_unlocked_) {
         max_w = (std::max)(max_w, s_px(184, dpi));
         total_h += s_px(15, dpi);
     }
 
-    out_w = (std::min)(s_px(420, dpi), max_w + pad_x * 2);
+    out_w = (std::min)(s_px(460, dpi), max_w + pad_x * 2);
+    out_h = total_h;
+}
+
+void FpsOverlay::measure_msi(const FpsOverlayData& d, const FpsTelemetry& fps, unsigned int dpi, int& out_w, int& out_h) {
+    if (!scratch_dc_) ensure_dib(64, 64);
+    const ThemePalette& pal = theme_palette(d.osd.theme);
+    auto rows = build_msi_rows(d, fps, pal);
+    int pad_x = s_px(10, dpi);
+    int pad_y = s_px(7, dpi);
+    int col_lbl_w = s_px(42, dpi);
+    int gap_w = s_px(10, dpi);
+    int graph_h = normalize_graph_height_px(d.osd.graph_height_px);
+
+    if (rows.empty() && !d.osd.metrics.show_graph) {
+        out_w = s_px(156, dpi);
+        out_h = s_px(32, dpi);
+        return;
+    }
+
+    int max_val_w = s_px(120, dpi);
+    for (const auto& row : rows) {
+        col_lbl_w = (std::max)(col_lbl_w, measure_text_w(row.label.c_str(), font_xs_) + s_px(8, dpi));
+        int vw = 0;
+        for (size_t i = 0; i < row.values.size(); ++i) {
+            if (i > 0) vw += gap_w;
+            vw += measure_text_w(row.values[i].text.c_str(), font_sm_);
+        }
+        max_val_w = (std::max)(max_val_w, vw + s_px(4, dpi));
+    }
+
+    int content_w = col_lbl_w + max_val_w;
+    if (d.osd.metrics.show_graph) content_w = (std::max)(content_w, s_px(216, dpi));
+    if (drag_unlocked_) content_w = (std::max)(content_w, s_px(184, dpi));
+
+    int total_h = pad_y * 2 + static_cast<int>(rows.size()) * s_px(16, dpi);
+    if (d.osd.metrics.show_graph) total_h += s_px(graph_h + 6, dpi);
+    if (drag_unlocked_) total_h += s_px(15, dpi);
+
+    out_w = (std::min)(s_px(480, dpi), content_w + pad_x * 2);
     out_h = total_h;
 }
 
 void FpsOverlay::measure_strip(const FpsOverlayData& d, const FpsTelemetry& fps, unsigned int dpi, int& out_w, int& out_h) {
     if (!scratch_dc_) ensure_dib(64, 64);
-    auto segs = build_strip_segments(d, fps);
-    int w = s_px(10 + 10, dpi); // left pad + dot + right pad
+    const ThemePalette& pal = theme_palette(d.osd.theme);
+    auto segs = build_strip_segments(d, fps, pal);
+    int w = s_px(10 + 10, dpi);
     int sep_w = measure_text_w(L"|", font_xs_) + s_px(10, dpi);
     for (size_t i = 0; i < segs.size(); ++i) {
         if (i > 0) w += sep_w;
@@ -947,34 +1229,37 @@ void FpsOverlay::measure_strip(const FpsOverlayData& d, const FpsTelemetry& fps,
     }
     if (d.osd.metrics.show_graph) w += s_px(64, dpi);
     if (drag_unlocked_) w += s_px(48, dpi);
-    out_w = (std::min)(s_px(980, dpi), w + s_px(10, dpi));
+    out_w = (std::min)(s_px(1040, dpi), w + s_px(10, dpi));
     out_h = s_px(28, dpi);
 }
 
 void FpsOverlay::render_card(int w, int h, const FpsOverlayData& d, const FpsTelemetry& fps, unsigned int dpi) {
     const auto& m = d.osd.metrics;
     const auto& t = d.telemetry;
+    const ThemePalette& pal = theme_palette(d.osd.theme);
     bool minimal = (d.osd.layout == "minimal") || (d.osd.opacity_pct <= 0);
     uint8_t bg_a = minimal ? 0 : static_cast<uint8_t>(std::lround(std::clamp(d.osd.opacity_pct, 0, 90) * 2.55f));
     bool strong_shadow = minimal || (d.osd.opacity_pct < 35);
+    int graph_h = normalize_graph_height_px(d.osd.graph_height_px);
 
-    draw_rounded_bg(w, h, static_cast<float>(s_px(10, dpi)), bg_a, drag_unlocked_, minimal ? 0 : 34, false);
+    draw_rounded_bg(w, h, static_cast<float>(s_px(10, dpi)), bg_a, drag_unlocked_, !minimal && d.osd.show_border, d.osd.theme);
 
     int pad_x = s_px(10, dpi);
     int y = s_px(7, dpi);
     int inner_w = w - pad_x * 2;
     bool has_fps_val = fps.active || d.preview_mode;
 
-    bool has_fps_row = m.show_fps || m.show_frametime || (m.show_api_and_app && !(m.show_avg_fps || m.show_low_1pct));
-    bool has_sec_row = m.show_avg_fps || m.show_low_1pct || (m.show_api_and_app && !fps.target_name.empty());
+    bool has_fps_row = m.show_fps || m.show_frametime || (m.show_api_and_app && !(m.show_avg_fps || m.show_low_1pct || m.show_low_01pct));
+    bool has_sec_row = m.show_avg_fps || m.show_low_1pct || m.show_low_01pct || (m.show_api_and_app && !fps.target_name.empty());
     bool has_gpu_row = has_any_gpu_metric(m);
     bool has_cpu_row = has_any_cpu_metric(m);
     bool has_ram_row = m.show_ram;
+    bool has_sys_row = has_any_sys_metric(m);
     bool has_graph_row = m.show_graph;
 
-    if (!has_fps_row && !has_sec_row && !has_gpu_row && !has_cpu_row && !has_ram_row && !has_graph_row) {
+    if (!has_fps_row && !has_sec_row && !has_gpu_row && !has_cpu_row && !has_ram_row && !has_sys_row && !has_graph_row) {
         draw_text_aa(pad_x, y, inner_w, s_px(18, dpi), L"OSD (no metrics selected)", font_sm_,
-                     148, 163, 184, 220, strong_shadow, DT_CENTER | DT_VCENTER);
+                     pal.val_muted.r, pal.val_muted.g, pal.val_muted.b, 220, strong_shadow, DT_CENTER | DT_VCENTER);
         return;
     }
 
@@ -985,14 +1270,14 @@ void FpsOverlay::render_card(int w, int h, const FpsOverlayData& d, const FpsTel
             wchar_t fbuf[24]{};
             if (has_fps_val) swprintf_s(fbuf, L"%.0f", fps.fps);
             else wcscpy_s(fbuf, L"--");
-            Rgba fc = has_fps_val ? fps_color(fps.fps) : Rgba{148, 163, 184, 255};
+            Rgba fc = has_fps_val ? fps_color(fps.fps, pal) : pal.val_muted;
             int fw = measure_text_w(fbuf, font_fps_);
             draw_text_aa(x, y - s_px(2, dpi), fw + s_px(4, dpi), row_h + s_px(2, dpi), fbuf, font_fps_,
                          fc.r, fc.g, fc.b, 255, strong_shadow, DT_LEFT | DT_VCENTER);
             x += fw + s_px(4, dpi);
             int uw = measure_text_w(L"FPS", font_xs_);
             draw_text_aa(x, y + s_px(6, dpi), uw + s_px(4, dpi), s_px(14, dpi), L"FPS", font_xs_,
-                         168, 182, 200, 235, strong_shadow, DT_LEFT | DT_VCENTER);
+                         pal.label_fps.r, pal.label_fps.g, pal.label_fps.b, 235, strong_shadow, DT_LEFT | DT_VCENTER);
             x += uw + s_px(12, dpi);
         }
 
@@ -1004,7 +1289,7 @@ void FpsOverlay::render_card(int w, int h, const FpsOverlayData& d, const FpsTel
             int px = w - pad_x - pw;
             int py = y + (row_h - ph) / 2;
             bool is_prev = (fps.api_tag == "PREVIEW");
-            Rgba pcol = is_prev ? Rgba{250, 204, 21, 255} : Rgba{56, 189, 248, 255};
+            Rgba pcol = is_prev ? pal.warn : pal.accent;
             if (!minimal) {
                 draw_pill_bg(px, py, pw, ph,
                              static_cast<uint8_t>(pcol.r / 4),
@@ -1020,7 +1305,7 @@ void FpsOverlay::render_card(int w, int h, const FpsOverlayData& d, const FpsTel
             wchar_t ftbuf[32]{};
             if (has_fps_val) swprintf_s(ftbuf, L"%.1f ms", fps.frametime_ms);
             else wcscpy_s(ftbuf, L"-- ms");
-            Rgba ftc = has_fps_val ? frametime_color(fps.frametime_ms) : Rgba{148, 163, 184, 255};
+            Rgba ftc = has_fps_val ? frametime_color(fps.frametime_ms, pal) : pal.val_muted;
             int ftw = measure_text_w(ftbuf, font_med_);
             int rx = (m.show_api_and_app && !fps.api_tag.empty())
                          ? (w - pad_x - (measure_text_w(win::utf8_to_wide(fps.api_tag).c_str(), font_xs_) + s_px(18, dpi)) - ftw)
@@ -1040,7 +1325,8 @@ void FpsOverlay::render_card(int w, int h, const FpsOverlayData& d, const FpsTel
             if (has_fps_val) swprintf_s(abuf, L"AVG %.0f", fps.avg_fps);
             else wcscpy_s(abuf, L"AVG --");
             int aw = measure_text_w(abuf, font_sm_);
-            draw_text_aa(x, y, aw + s_px(4, dpi), rh, abuf, font_sm_, 203, 213, 225, 240, strong_shadow, DT_LEFT | DT_VCENTER);
+            draw_text_aa(x, y, aw + s_px(4, dpi), rh, abuf, font_sm_,
+                         pal.val_primary.r, pal.val_primary.g, pal.val_primary.b, 240, strong_shadow, DT_LEFT | DT_VCENTER);
             x += aw + s_px(10, dpi);
         }
         if (m.show_low_1pct) {
@@ -1048,14 +1334,25 @@ void FpsOverlay::render_card(int w, int h, const FpsOverlayData& d, const FpsTel
             if (has_fps_val && fps.low_1pct_fps > 0.1) swprintf_s(lbuf, L"1%% %.0f", fps.low_1pct_fps);
             else wcscpy_s(lbuf, L"1%% --");
             int lw = measure_text_w(lbuf, font_sm_);
-            draw_text_aa(x, y, lw + s_px(4, dpi), rh, lbuf, font_sm_, 203, 213, 225, 225, strong_shadow, DT_LEFT | DT_VCENTER);
+            draw_text_aa(x, y, lw + s_px(4, dpi), rh, lbuf, font_sm_,
+                         pal.val_primary.r, pal.val_primary.g, pal.val_primary.b, 225, strong_shadow, DT_LEFT | DT_VCENTER);
+            x += lw + s_px(10, dpi);
+        }
+        if (m.show_low_01pct) {
+            wchar_t lbuf[32]{};
+            if (has_fps_val && fps.low_01pct_fps > 0.1) swprintf_s(lbuf, L"0.1%% %.0f", fps.low_01pct_fps);
+            else wcscpy_s(lbuf, L"0.1%% --");
+            int lw = measure_text_w(lbuf, font_sm_);
+            draw_text_aa(x, y, lw + s_px(4, dpi), rh, lbuf, font_sm_,
+                         pal.val_muted.r, pal.val_muted.g, pal.val_muted.b, 225, strong_shadow, DT_LEFT | DT_VCENTER);
             x += lw + s_px(8, dpi);
         }
         if (m.show_api_and_app && !fps.target_name.empty()) {
             int rem = (w - pad_x) - x;
             if (rem > s_px(36, dpi)) {
                 std::wstring nm = truncate_wide(fps.target_name, 14);
-                draw_text_aa(x, y, rem, rh, nm.c_str(), font_xs_, 148, 163, 184, 215, strong_shadow, DT_RIGHT | DT_VCENTER);
+                draw_text_aa(x, y, rem, rh, nm.c_str(), font_xs_,
+                             pal.val_muted.r, pal.val_muted.g, pal.val_muted.b, 215, strong_shadow, DT_RIGHT | DT_VCENTER);
             }
         }
         y += s_px(16, dpi);
@@ -1071,24 +1368,78 @@ void FpsOverlay::render_card(int w, int h, const FpsOverlayData& d, const FpsTel
 
     if (has_gpu_row) {
         Rgba vc = (t.nvml_available && m.show_gpu_temp)
-                      ? temp_color(t.rtx_temp_c, d.thermal_warn_c)
-                      : Rgba{226, 232, 240, 255};
-        draw_kv_row(L"GPU", {196, 181, 253, 255}, build_gpu_line(t, m), vc);
+                      ? temp_color(t.rtx_temp_c, d.thermal_warn_c, pal)
+                      : pal.val_primary;
+        draw_kv_row(L"GPU", pal.label_gpu, build_gpu_line(t, m), vc);
     }
     if (has_cpu_row) {
         Rgba vc = (t.cpu_temp_available && m.show_cpu_temp)
-                      ? temp_color(t.cpu_temp_c, 85.0)
-                      : Rgba{226, 232, 240, 255};
-        draw_kv_row(L"CPU", {125, 211, 252, 255}, build_cpu_line(t, m), vc);
+                      ? temp_color(t.cpu_temp_c, 85.0, pal)
+                      : pal.val_primary;
+        draw_kv_row(L"CPU", pal.label_cpu, build_cpu_line(t, m), vc);
     }
     if (has_ram_row) {
-        Rgba vc = ram_color_rgba(t.ram_used_gb, d.ram_warn_gb, d.ram_critical_gb);
-        draw_kv_row(L"RAM", {134, 239, 172, 255}, build_ram_line(t), vc);
+        draw_kv_row(L"RAM", pal.label_ram, build_ram_line(t), ram_color_rgba(t.ram_used_gb, d.ram_warn_gb, d.ram_critical_gb, pal));
+    }
+    if (has_sys_row) {
+        draw_kv_row(L"SYS", pal.label_sys, build_sys_line(t, m), pal.val_primary);
     }
     if (has_graph_row) {
-        int gh = s_px(32, dpi);
-        draw_graph(pad_x, y + s_px(2, dpi), inner_w, gh, fps, d.osd.graph_mode, true, strong_shadow, dpi);
-        y += s_px(36, dpi);
+        int gh = s_px(graph_h, dpi);
+        draw_graph(pad_x, y + s_px(2, dpi), inner_w, gh, fps, d.osd.graph_mode, d.osd.theme, true, strong_shadow, dpi);
+        y += s_px(graph_h + 4, dpi);
+    }
+    if (drag_unlocked_) {
+        draw_text_aa(pad_x, y, inner_w, s_px(13, dpi), L"Drag to move \u00B7 release to lock",
+                     font_xs_, 34, 211, 238, 240, true, DT_CENTER | DT_VCENTER);
+    }
+}
+
+void FpsOverlay::render_msi(int w, int h, const FpsOverlayData& d, const FpsTelemetry& fps, unsigned int dpi) {
+    const ThemePalette& pal = theme_palette(d.osd.theme);
+    bool minimal = (d.osd.opacity_pct <= 0);
+    uint8_t bg_a = minimal ? 0 : static_cast<uint8_t>(std::lround(std::clamp(d.osd.opacity_pct, 0, 90) * 2.55f));
+    bool strong_shadow = minimal || (d.osd.opacity_pct < 35);
+    int graph_h = normalize_graph_height_px(d.osd.graph_height_px);
+
+    draw_rounded_bg(w, h, static_cast<float>(s_px(6, dpi)), bg_a, drag_unlocked_, !minimal && d.osd.show_border, d.osd.theme);
+
+    auto rows = build_msi_rows(d, fps, pal);
+    int pad_x = s_px(10, dpi);
+    int y = s_px(7, dpi);
+    int inner_w = w - pad_x * 2;
+    if (rows.empty() && !d.osd.metrics.show_graph) {
+        draw_text_aa(pad_x, y, inner_w, s_px(18, dpi), L"OSD (no metrics selected)", font_sm_,
+                     pal.val_muted.r, pal.val_muted.g, pal.val_muted.b, 220, strong_shadow, DT_CENTER | DT_VCENTER);
+        return;
+    }
+
+    int col_lbl_w = s_px(42, dpi);
+    for (const auto& row : rows) {
+        col_lbl_w = (std::max)(col_lbl_w, measure_text_w(row.label.c_str(), font_xs_) + s_px(8, dpi));
+    }
+    int gap_w = s_px(10, dpi);
+    int rh = s_px(15, dpi);
+
+    for (const auto& row : rows) {
+        draw_text_aa(pad_x, y, col_lbl_w, rh, row.label.c_str(), font_xs_,
+                     row.label_color.r, row.label_color.g, row.label_color.b, 245, strong_shadow, DT_LEFT | DT_VCENTER);
+        int x = pad_x + col_lbl_w;
+        for (size_t i = 0; i < row.values.size(); ++i) {
+            if (i > 0) x += gap_w;
+            const auto& seg = row.values[i];
+            int sw = measure_text_w(seg.text.c_str(), font_sm_);
+            draw_text_aa(x, y, sw + s_px(4, dpi), rh, seg.text.c_str(), font_sm_,
+                         seg.color.r, seg.color.g, seg.color.b, 250, strong_shadow, DT_LEFT | DT_VCENTER);
+            x += sw;
+        }
+        y += s_px(16, dpi);
+    }
+
+    if (d.osd.metrics.show_graph) {
+        int gh = s_px(graph_h, dpi);
+        draw_graph(pad_x, y + s_px(4, dpi), inner_w, gh, fps, d.osd.graph_mode, d.osd.theme, true, strong_shadow, dpi);
+        y += s_px(graph_h + 6, dpi);
     }
     if (drag_unlocked_) {
         draw_text_aa(pad_x, y, inner_w, s_px(13, dpi), L"Drag to move \u00B7 release to lock",
@@ -1097,15 +1448,16 @@ void FpsOverlay::render_card(int w, int h, const FpsOverlayData& d, const FpsTel
 }
 
 void FpsOverlay::render_strip(int w, int h, const FpsOverlayData& d, const FpsTelemetry& fps, unsigned int dpi) {
+    const ThemePalette& pal = theme_palette(d.osd.theme);
     bool minimal = (d.osd.opacity_pct <= 0);
     uint8_t bg_a = minimal ? 0 : static_cast<uint8_t>(std::lround(std::clamp(d.osd.opacity_pct, 0, 90) * 2.55f));
     bool strong_shadow = minimal || (d.osd.opacity_pct < 35);
 
-    draw_rounded_bg(w, h, h * 0.5f, bg_a, drag_unlocked_, minimal ? 0 : 36, false);
+    draw_rounded_bg(w, h, h * 0.5f, bg_a, drag_unlocked_, !minimal && d.osd.show_border, d.osd.theme);
 
     int x = s_px(9, dpi);
     int cy = h / 2;
-    Rgba dot = (fps.active || d.preview_mode) ? fps_color(fps.fps) : Rgba{56, 189, 248, 255};
+    Rgba dot = (fps.active || d.preview_mode) ? fps_color(fps.fps, pal) : pal.accent;
     float dr = static_cast<float>(s_px(3, dpi));
     for (int py = cy - s_px(4, dpi); py <= cy + s_px(4, dpi); ++py) {
         for (int px = x; px <= x + s_px(8, dpi); ++px) {
@@ -1117,14 +1469,15 @@ void FpsOverlay::render_strip(int w, int h, const FpsOverlayData& d, const FpsTe
     }
     x += s_px(12, dpi);
 
-    auto segs = build_strip_segments(d, fps);
+    auto segs = build_strip_segments(d, fps, pal);
     int sep_w = measure_text_w(L"|", font_xs_);
     int rh = s_px(18, dpi);
     int ry = (h - rh) / 2;
     for (size_t i = 0; i < segs.size(); ++i) {
         if (i > 0) {
             x += s_px(5, dpi);
-            draw_text_aa(x, ry, sep_w + 2, rh, L"|", font_xs_, 148, 163, 184, 130, strong_shadow, DT_CENTER | DT_VCENTER);
+            draw_text_aa(x, ry, sep_w + 2, rh, L"|", font_xs_,
+                         pal.separator.r, pal.separator.g, pal.separator.b, pal.separator.a, strong_shadow, DT_CENTER | DT_VCENTER);
             x += sep_w + s_px(5, dpi);
         }
         int sw = measure_text_w(segs[i].text.c_str(), font_sm_);
@@ -1137,7 +1490,7 @@ void FpsOverlay::render_strip(int w, int h, const FpsOverlayData& d, const FpsTe
         int gw = s_px(56, dpi);
         int gh = h - s_px(8, dpi);
         int gx = x + s_px(8, dpi);
-        draw_graph(gx, s_px(4, dpi), gw, gh, fps, d.osd.graph_mode, false, strong_shadow, dpi);
+        draw_graph(gx, s_px(4, dpi), gw, gh, fps, d.osd.graph_mode, d.osd.theme, false, strong_shadow, dpi);
         x = gx + gw;
     }
     if (drag_unlocked_) {
@@ -1188,7 +1541,8 @@ void FpsOverlay::render_and_present(bool force_move) {
     HWND hw = static_cast<HWND>(hwnd_);
     if (!hw) return;
 
-    unsigned int dpi = query_hwnd_dpi(hw);
+    unsigned int base_dpi = query_hwnd_dpi(hw);
+    unsigned int dpi = effective_dpi_for(base_dpi, data_.osd.scale_pct);
     ensure_fonts(dpi);
     FpsTelemetry fps = resolve_display_fps(data_);
     PaintKey key = compute_paint_key(data_, fps, dpi);
@@ -1199,13 +1553,16 @@ void FpsOverlay::render_and_present(bool force_move) {
     int w = 220;
     int h = 92;
     bool is_strip = (data_.osd.layout == "strip");
+    bool is_msi = (data_.osd.layout == "msi");
     if (is_strip) measure_strip(data_, fps, dpi, w, h);
+    else if (is_msi) measure_msi(data_, fps, dpi, w, h);
     else measure_card(data_, fps, dpi, w, h);
 
     if (!ensure_dib(w, h)) return;
     std::fill_n(dib_bits_, static_cast<size_t>(w) * static_cast<size_t>(h), 0u);
 
     if (is_strip) render_strip(w, h, data_, fps, dpi);
+    else if (is_msi) render_msi(w, h, data_, fps, dpi);
     else render_card(w, h, data_, fps, dpi);
 
     reposition_window(w, h, data_.osd, force_move);

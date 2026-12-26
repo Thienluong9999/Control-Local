@@ -303,6 +303,7 @@ struct DaemonApp {
         };
         tcb.on_open_ui = [this]() { launch_ui(""); };
         tcb.on_open_approvals = [this]() { launch_ui("--tab=approvals"); };
+        tcb.on_open_osd_settings = [this]() { launch_ui("--tab=osd"); };
         tcb.on_start_game_mode = [this]() {
             OperatingMode cur = OperatingMode::Auto;
             {
@@ -398,7 +399,7 @@ struct DaemonApp {
             fps_metrics.reset_session();
             push_hud_state_now();
         };
-        tcb.on_preview_osd = [this]() { trigger_osd_preview(10); };
+        tcb.on_preview_osd = [this]() { trigger_osd_preview(30); };
         tcb.on_update_osd_config = [this](const OsdConfig& osd) { apply_osd_config(osd); };
         std::string init_edge;
         int init_x = -1;
@@ -515,13 +516,24 @@ struct DaemonApp {
     }
 
     void sanitize_osd_config(OsdConfig& osd) {
-        if (osd.layout != "card" && osd.layout != "strip" && osd.layout != "minimal") osd.layout = "card";
+        if (osd.layout != "card" && osd.layout != "msi" &&
+            osd.layout != "strip" && osd.layout != "minimal") {
+            osd.layout = "card";
+        }
         if (osd.corner != "top_left" && osd.corner != "top_right" &&
             osd.corner != "bottom_left" && osd.corner != "bottom_right" && osd.corner != "custom") {
             osd.corner = "top_left";
         }
+        if (osd.theme != "modern" && osd.theme != "msi_classic" &&
+            osd.theme != "neon" && osd.theme != "mono") {
+            osd.theme = "modern";
+        }
         if (osd.graph_mode != "frametime" && osd.graph_mode != "fps") osd.graph_mode = "frametime";
         osd.opacity_pct = std::clamp(osd.opacity_pct, 0, 90);
+        osd.exit_delay_sec = std::clamp(osd.exit_delay_sec, 1, 8);
+        osd.scale_pct = std::clamp(osd.scale_pct, 85, 140);
+        osd.refresh_hz = (osd.refresh_hz <= 3) ? 2 : (osd.refresh_hz <= 6 ? 4 : 8);
+        osd.graph_height_px = (osd.graph_height_px <= 29) ? 24 : (osd.graph_height_px <= 41 ? 34 : 48);
     }
 
     void sync_etw_async(bool want_run) {
@@ -562,7 +574,7 @@ struct DaemonApp {
         bool man_show = fps_manual_override_show.load();
         bool auto_show = cfg.rules.osd.enabled && cfg.rules.osd.auto_switch_on_game && last_game_detected;
         vis = prev ? true : (man_set ? man_show : auto_show);
-        suppress = vis && !prev && cfg.rules.osd.hide_mini_bar_in_game;
+        suppress = vis && !prev && last_game_detected && cfg.rules.osd.hide_mini_bar_in_game;
     }
 
     void apply_osd_config(OsdConfig osd) {
@@ -575,25 +587,34 @@ struct DaemonApp {
         }
         save_rules_config(cfg.root, updated);
         if (win::now_epoch_ms() < preview_until_ms.load()) {
-            preview_until_ms.store(win::now_epoch_ms() + 10000);
+            preview_until_ms.store(win::now_epoch_ms() + 30000);
         }
         push_hud_state_now();
     }
 
     void toggle_fps_overlay(std::optional<bool> explicit_vis) {
         bool next_vis = false;
+        bool in_game_now = false;
         {
             std::lock_guard<std::mutex> lk(state_mtx);
             bool cur_v = false, cur_p = false, cur_s = false;
             compute_osd_flags_locked(win::now_epoch_ms(), cur_v, cur_p, cur_s);
             next_vis = explicit_vis.has_value() ? *explicit_vis : !cur_v;
+            in_game_now = last_game_detected;
         }
         if (!next_vis) {
             preview_until_ms.store(0);
             fps_osd_drag_unlocked.store(false);
+            if (!in_game_now) {
+                fps_manual_override_set.store(false);
+            } else {
+                fps_manual_override_set.store(true);
+                fps_manual_override_show.store(false);
+            }
+        } else {
+            fps_manual_override_set.store(true);
+            fps_manual_override_show.store(true);
         }
-        fps_manual_override_set.store(true);
-        fps_manual_override_show.store(next_vis);
         sync_etw_async(next_vis);
         push_hud_state_now();
     }
@@ -604,7 +625,8 @@ struct DaemonApp {
             std::lock_guard<std::mutex> lk(state_mtx);
             next = cfg.rules.osd;
         }
-        if (next.layout == "card") next.layout = "strip";
+        if (next.layout == "card") next.layout = "msi";
+        else if (next.layout == "msi") next.layout = "strip";
         else if (next.layout == "strip") next.layout = "minimal";
         else next.layout = "card";
         apply_osd_config(next);
@@ -946,6 +968,25 @@ struct DaemonApp {
                 EmptyWorkingSet(GetCurrentProcess());
             }
             return ok_resp({{"hud_visible", vis}});
+        }
+
+        if (cmd == "set_hud_dock") {
+            std::string edge = win::to_lower_ascii(json_param(payload, "edge", "top"));
+            if (edge != "top" && edge != "bottom" && edge != "left" && edge != "right") {
+                return err_resp("Invalid dock edge");
+            }
+            RulesConfig updated;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                cfg.rules.hud_dock_edge = edge;
+                cfg.rules.hud_pos_x = -1;
+                cfg.rules.hud_pos_y = -1;
+                updated = cfg.rules;
+            }
+            save_rules_config(cfg.root, updated);
+            tray.set_dock_edge(edge);
+            push_hud_state_now();
+            return ok_resp({{"hud_dock_edge", edge}, {"rules", updated}});
         }
 
         if (cmd == "retrain_ml") {
@@ -1323,8 +1364,17 @@ struct DaemonApp {
             gdi.rtx_gpu_util_pct = snap.rtx_gpu_util_pct;
             gdi.fg_vram_mb = fg_vram_mb;
             gdi.fg_gpu_pref = fg_gpu_pref;
+            uint32_t tracked_pid = game_detector.tracked_game_pid();
+            gdi.tracked_game_alive = (tracked_pid == 0) ? true : win::is_process_running(tracked_pid);
+            gdi.exit_sustain_ms = static_cast<int64_t>(std::clamp(rules.osd.exit_delay_sec, 1, 8)) * 1000LL;
             gdi.etw_fg_active = (fps_snap.active && fps_snap.target_pid == snap.fg_pid && fps_snap.fps >= 10.0);
             bool in_game = game_detector.update(gdi);
+            bool exited_game_process = game_detector.last_update_exited_process();
+
+            if (exited_game_process && rules.osd.auto_reset_gaming_mode_on_exit && mode == OperatingMode::Gaming) {
+                set_mode(OperatingMode::Auto);
+                mode = OperatingMode::Auto;
+            }
 
             bool osd_vis = false;
             bool osd_prev = false;
@@ -1549,8 +1599,24 @@ struct DaemonApp {
             }
 
             int sleep_ms = self_shed_active ? rules.poll_interval_shed_ms : rules.poll_interval_normal_ms;
+            const uint32_t sleep_tracked_pid = game_detector.tracked_game_pid();
+            const uint32_t sleep_fg_pid = snap.fg_pid;
+            const bool watch_exit = (self_shed_active && sleep_ms >= 2000) || (sleep_tracked_pid != 0);
             for (int slept = 0; slept < sleep_ms && !stop_flag.load(); slept += 100) {
                 Sleep(100);
+                if (watch_exit && ((slept + 100) % 1000 == 0)) {
+                    if (sleep_tracked_pid != 0 && !win::is_process_running(sleep_tracked_pid)) {
+                        break;
+                    }
+                    if (self_shed_active) {
+                        HWND fgw = GetForegroundWindow();
+                        DWORD cur_fg_pid = 0;
+                        if (fgw) GetWindowThreadProcessId(fgw, &cur_fg_pid);
+                        if (cur_fg_pid != sleep_fg_pid) {
+                            break;
+                        }
+                    }
+                }
             }
         }
     }

@@ -83,6 +83,7 @@ void test_stutter_low_1pct_and_peak_graph() {
     CL_CHECK(s.active);
     CL_CHECK(approx(s.raw_frametime_ms, 50.0, 0.1));
     CL_CHECK(approx(s.low_1pct_fps, 20.0, 0.2));
+    CL_CHECK(approx(s.low_01pct_fps, 20.0, 0.2));
     CL_CHECK(!s.graph_frametimes_ms.empty());
     bool found_spike = false;
     bool found_min_fps = false;
@@ -98,6 +99,27 @@ void test_stutter_low_1pct_and_peak_graph() {
     auto scap = eng.snapshot(now_ms);
     CL_CHECK(scap.graph_frametimes_ms.size() == 96);
     CL_CHECK(scap.graph_fps.size() == 96);
+}
+
+void test_low_01pct_accuracy() {
+    constexpr int64_t kFreq = 10'000'000;
+    cl::FpsMetricsEngine eng(9999);
+    eng.set_foreground_hint(350, "SpikeGame.exe");
+
+    int64_t qpc = kFreq;
+    int64_t now_ms = 2000;
+    eng.on_present(350, cl::FpsSourceKind::Dxgi, qpc, kFreq, now_ms);
+    feed_frames(eng, 350, cl::FpsSourceKind::Dxgi, 49, 10.0, qpc, kFreq, now_ms);
+    CL_CHECK(eng.snapshot(now_ms).low_01pct_fps == 0.0); // < 50 frames
+
+    // 999 steady 10ms frames + 1 single 80ms spike = 1000 frames -> 0.1% low = 12.5 FPS
+    feed_frames(eng, 350, cl::FpsSourceKind::Dxgi, 950, 10.0, qpc, kFreq, now_ms);
+    feed_frames(eng, 350, cl::FpsSourceKind::Dxgi, 1, 80.0, qpc, kFreq, now_ms);
+    auto s = eng.snapshot(now_ms);
+    CL_CHECK(s.active);
+    CL_CHECK(approx(s.low_01pct_fps, 12.5, 0.2));
+    // 1% low averages slowest 10 frames (1x80ms + 9x10ms = 170ms / 10 = 17ms -> ~58.8 FPS)
+    CL_CHECK(approx(s.low_1pct_fps, 1000.0 / 17.0, 0.5));
 }
 
 void test_gap_filter_timeout_and_shell_ignore() {
@@ -199,6 +221,15 @@ void test_game_activity_detector() {
     CL_CHECK(cl::GameActivityDetector::is_excluded_non_game("discord.exe"));
     CL_CHECK(cl::GameActivityDetector::is_excluded_non_game("controllocal.exe"));
     CL_CHECK(cl::GameActivityDetector::is_excluded_non_game("windowsterminal.exe"));
+    CL_CHECK(cl::GameActivityDetector::is_excluded_non_game("steam.exe"));
+    CL_CHECK(cl::GameActivityDetector::is_excluded_non_game("steamwebhelper.exe"));
+    CL_CHECK(cl::GameActivityDetector::is_excluded_non_game("riotclientux.exe"));
+    CL_CHECK(cl::GameActivityDetector::is_excluded_non_game("epicgameslauncher.exe"));
+    CL_CHECK(cl::GameActivityDetector::is_excluded_non_game("battle.net.exe"));
+    CL_CHECK(cl::GameActivityDetector::is_excluded_non_game("antigravity.exe"));
+    CL_CHECK(cl::GameActivityDetector::is_excluded_non_game("obs64.exe"));
+    CL_CHECK(cl::GameActivityDetector::is_excluded_non_game("zalo.exe"));
+    CL_CHECK(cl::GameActivityDetector::is_excluded_non_game("telegram.exe"));
     CL_CHECK(!cl::GameActivityDetector::is_excluded_non_game("samplegame.exe"));
 
     cl::GameActivityDetector det;
@@ -215,18 +246,60 @@ void test_game_activity_detector() {
     excl.now_ms = 5000;
     CL_CHECK(!det.update(excl));
 
-    // Gaming mode enters instantly for non-excluded app
+    // Gaming mode on empty desktop or launchers MUST return false
+    for (const char* non_game : {"", "steam.exe", "riotclientux.exe", "antigravity.exe"}) {
+        cl::GameDetectInput ng;
+        ng.now_ms = 1000;
+        ng.mode = cl::OperatingMode::Gaming;
+        ng.fg_name = non_game;
+        ng.etw_fg_active = true;
+        ng.is_fullscreen = true;
+        CL_CHECK(!det.update(ng));
+    }
+
+    // Gaming mode without any real 3D signal MUST return false even for unknown exe
+    cl::GameDetectInput no3d;
+    no3d.now_ms = 1000;
+    no3d.mode = cl::OperatingMode::Gaming;
+    no3d.fg_name = "PlainApp.exe";
+    CL_CHECK(!det.update(no3d));
+
+    // Gaming mode enters instantly for real game with 3D signal and tracks PID
     cl::GameDetectInput gm;
     gm.now_ms = 1000;
     gm.mode = cl::OperatingMode::Gaming;
+    gm.fg_pid = 4242;
     gm.fg_name = "MyGame.exe";
+    gm.etw_fg_active = true;
     CL_CHECK(det.update(gm));
+    CL_CHECK(det.tracked_game_pid() == 4242);
+    CL_CHECK(!det.last_update_exited_process());
+
+    // Process terminated -> instant 0ms exit with last_update_exited_process() == true
+    cl::GameDetectInput dead;
+    dead.now_ms = 1100;
+    dead.mode = cl::OperatingMode::Gaming;
+    dead.fg_name = "";
+    dead.tracked_game_alive = false;
+    dead.exit_sustain_ms = 5000;
+    CL_CHECK(!det.update(dead));
+    CL_CHECK(det.last_update_exited_process());
+    CL_CHECK(det.tracked_game_pid() == 0);
+
+    // Next update clears exited flag
+    dead.now_ms = 1200;
+    CL_CHECK(!det.update(dead));
+    CL_CHECK(!det.last_update_exited_process());
+
     det.reset();
     CL_CHECK(!det.in_game());
+    CL_CHECK(det.tracked_game_pid() == 0);
+    CL_CHECK(!det.last_update_exited_process());
 
     // Enter hysteresis: 1500ms sustained true
     cl::GameDetectInput gi;
     gi.now_ms = 1000;
+    gi.fg_pid = 5151;
     gi.fg_name = "UnknownApp3D.exe";
     gi.nvml_available = true;
     gi.fg_vram_mb = 512.0;
@@ -236,20 +309,26 @@ void test_game_activity_detector() {
     CL_CHECK(!det.update(gi));
     gi.now_ms = 2500;
     CL_CHECK(det.update(gi));
+    CL_CHECK(det.tracked_game_pid() == 5151);
 
-    // Exit hysteresis: brief alt-tab (<4000ms) keeps in_game true
+    // Exit hysteresis with tracked_game_alive = true honors exit_sustain_ms (default 3000ms)
     cl::GameDetectInput desktop;
     desktop.now_ms = 3000;
     desktop.fg_name = "explorer.exe";
+    desktop.tracked_game_alive = true;
+    desktop.exit_sustain_ms = 3000;
     CL_CHECK(det.update(desktop));
-    desktop.now_ms = 6999;
+    desktop.now_ms = 5999;
     CL_CHECK(det.update(desktop));
-    desktop.now_ms = 7000;
+    desktop.now_ms = 6000;
     CL_CHECK(!det.update(desktop));
+    CL_CHECK(!det.last_update_exited_process());
+    CL_CHECK(det.tracked_game_pid() == 0);
 
     // iGPU fullscreen triggers for non-excluded app after 1500ms
     cl::GameDetectInput igpu;
     igpu.now_ms = 10000;
+    igpu.fg_pid = 6161;
     igpu.fg_name = "Indie2D.exe";
     igpu.nvml_available = false;
     igpu.is_fullscreen = true;
@@ -257,16 +336,17 @@ void test_game_activity_detector() {
     igpu.now_ms = 11500;
     CL_CHECK(det.update(igpu));
 
-    // Brief 1000ms false cancels exit timer
+    // Custom exit_sustain_ms = 5000ms + brief false cancels exit timer
     desktop.now_ms = 12000;
+    desktop.exit_sustain_ms = 5000;
     CL_CHECK(det.update(desktop));
     igpu.now_ms = 13000;
     CL_CHECK(det.update(igpu));
     desktop.now_ms = 14000;
     CL_CHECK(det.update(desktop));
-    desktop.now_ms = 17999;
+    desktop.now_ms = 18999;
     CL_CHECK(det.update(desktop));
-    desktop.now_ms = 18000;
+    desktop.now_ms = 19000;
     CL_CHECK(!det.update(desktop));
 }
 
@@ -275,6 +355,7 @@ void test_game_activity_detector() {
 int main() {
     test_steady_60_and_144();
     test_stutter_low_1pct_and_peak_graph();
+    test_low_01pct_accuracy();
     test_gap_filter_timeout_and_shell_ignore();
     test_source_dedup();
     test_game_activity_detector();

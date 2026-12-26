@@ -39,6 +39,15 @@ Control Local/
 │   ├── daemon/                      # Telemetry, Tiny-ML, SafetyGuard, AiBridge, StorageScanner, fps_metrics.*, fps_etw.*, fps_overlay.*, Tray/HUD
 │   ├── elevated/                    # --elevated mode (strictly allowlisted: standby, service, read-only storage, fps-etw-start/stop)
 │   └── ui/                          # --ui mode: DX11 + Dear ImGui dashboard & panels (4 main tabs + Settings/Logs)
+│       ├── panels/                  # Tab panels (panel_rules_ml.cpp hosts the 2-column Settings Hub)
+│       └── settings/                # Modular Settings Hub (auto-globbed by CMake UI_SETTINGS_SOURCES)
+│           ├── settings_registry.hpp
+│           ├── settings_general.cpp
+│           ├── settings_osd.cpp
+│           ├── settings_minibar.cpp
+│           ├── settings_automation.cpp
+│           ├── settings_permissions.cpp
+│           └── settings_advanced.cpp
 ├── tests/                           # C++ unit & regression tests (CTest, incl. test_fps_metrics.cpp)
 └── tools/
     └── train_gatekeeper.py          # Hardware-adaptive offline GBDT trainer (--ram-gb, --vram-mb)
@@ -93,11 +102,18 @@ To add a new panel:
 3. Keep storage commands **strictly read-only** — never add `DeleteFileW`, `RemoveDirectoryW`, or `SHFileOperationW` to `src/elevated/main_elevated.cpp`.
 4. Write compact JSON output and exit immediately so the elevated process retains 0 MB RAM.
 
-### F. Adding a New Customizable Gaming OSD Metric
-1. Add a `bool show_<metric> = false;` field (and update `to_json` / `from_json` using `json_get_opt`) in `OsdMetricsConfig` inside `src/common/types.hpp` and mirror its default in `config/rules.json`.
-2. Update `FpsOverlay` (`src/daemon/fps_overlay.cpp`) layout measurement, `PaintKey` dirty-check, and rendering for `card`, `strip`, and `minimal` modes so the window auto-fits tightly when toggled.
-3. Add the corresponding checkbox (and optional preset toggle) in the `Gaming OSD & FPS` card inside `src/ui/panels/panel_rules_ml.cpp` so changes auto-save via `update_osd_config`.
-4. Add JSON round-trip assertions in `tests/test_ipc_config.cpp` and verify `test_fps_metrics` / `test_ipc_config` pass.
+### F. Adding a New Settings Module
+The `Cài đặt` tab hosts a 2-column Modular Settings Hub (`src/ui/panels/panel_rules_ml.cpp`) that renders only the active module.
+
+1. Create `src/ui/settings/settings_<name>.cpp` implementing `void render_settings_<name>(SettingsContext& ctx)`. CMake auto-globs `src/ui/settings/*.cpp` via `UI_SETTINGS_SOURCES`.
+2. Declare the function and add one `{id, title, subtitle, render_settings_<name>}` entry in `all_settings_modules()` inside `src/ui/settings/settings_registry.hpp`.
+3. Optionally handle deep-linking in `src/ui/main_ui.cpp` using `--section=<id>` (and `kMsgSwitchTab` if switching an already-open Dashboard window).
+
+### G. Adding a New Customizable Gaming OSD Metric
+1. Add a `bool show_<metric> = false;` field (and update `to_json` / `from_json` using `json_get_opt`) in `OsdMetricsConfig` inside `src/common/types.hpp`, and mirror its default in `config/rules.json`.
+2. Update the shared formatters (`build_gpu_line`, `build_cpu_line`, `build_sys_line`) and `FpsOverlay` (`src/daemon/fps_overlay.cpp`) layout measurement, `PaintKey` dirty-check, and rendering across all 4 layouts (`card`, `msi`, `strip`, `minimal`) so the window auto-fits tightly when toggled.
+3. Add the corresponding checkbox (and optional preset toggle) inside `src/ui/settings/settings_osd.cpp` so changes auto-save via `update_osd_config`. If it should also be toggleable from the System Tray, add an item under `Chọn chỉ số nhanh` in `src/daemon/tray_and_hud.cpp`.
+4. Add JSON round-trip assertions in `tests/test_ipc_config.cpp` (plus `tests/test_fps_metrics.cpp` if adding derived metrics like `low_01pct_fps`) and verify `ctest` passes.
 
 ---
 

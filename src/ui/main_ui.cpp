@@ -19,6 +19,7 @@
 
 #include "common/app_modes.hpp"
 #include "common/win_utils.hpp"
+#include "ui/settings/settings_registry.hpp"
 #include "ui/ui_state.hpp"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -29,6 +30,11 @@ constexpr wchar_t kMutexName[] = L"Local\\ControlLocalUiSingleton";
 constexpr wchar_t kWndClass[]  = L"ControlLocalMainUiWnd";
 constexpr wchar_t kWndTitle[]  = L"Control Local — Bảng điều khiển";
 constexpr UINT    kMsgUiWake   = WM_APP + 10;
+constexpr UINT    kMsgSwitchTab = WM_APP + 11;
+
+int g_pending_tab_req = -1;
+int g_pending_subtab_req = -1;
+int g_pending_section_idx = -1;
 
 ID3D11Device*           g_pd3dDevice = nullptr;
 ID3D11DeviceContext*    g_pd3dDeviceContext = nullptr;
@@ -192,6 +198,11 @@ LRESULT WINAPI wnd_proc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case kMsgUiWake:
             return 0;
+        case kMsgSwitchTab:
+            g_pending_tab_req = static_cast<int>(wParam);
+            g_pending_subtab_req = static_cast<int>(LOWORD(lParam));
+            g_pending_section_idx = static_cast<int>(HIWORD(lParam));
+            return 0;
         case WM_SIZE:
             if (wParam == SIZE_MINIMIZED) return 0;
             g_ResizeWidth = LOWORD(lParam);
@@ -220,15 +231,36 @@ void pin_self_to_igpu() {
     }
 }
 
-int parse_initial_tab(LPWSTR cmd_line, int& out_settings_subtab) {
+int parse_initial_tab(LPWSTR cmd_line, int& out_settings_subtab, std::string& out_section) {
     out_settings_subtab = 0;
+    out_section.clear();
     if (!cmd_line) return 0;
     std::string s = cl::win::to_lower_ascii(cl::win::wide_to_utf8(cmd_line));
+
+    size_t sec_pos = s.find("--section=");
+    if (sec_pos != std::string::npos) {
+        std::string sec = s.substr(sec_pos + 10);
+        size_t sec_end = sec.find_first_of(" \t\"");
+        if (sec_end != std::string::npos) sec.resize(sec_end);
+        out_section = sec;
+    }
+
     size_t pos = s.find("--tab=");
-    if (pos == std::string::npos) return 0;
+    if (pos == std::string::npos) {
+        if (!out_section.empty()) {
+            out_settings_subtab = 0;
+            return 4;
+        }
+        return 0;
+    }
     std::string val = s.substr(pos + 6);
     size_t end = val.find_first_of(" \t\"");
     if (end != std::string::npos) val.resize(end);
+    if (val == "osd" || val == "fps") {
+        out_settings_subtab = 0;
+        out_section = "osd";
+        return 4;
+    }
     if (val == "approvals") {
         out_settings_subtab = 1;
         return 4;
@@ -539,21 +571,35 @@ int cl::run_ui_main(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
     (void)hPrevInstance;
     pin_self_to_igpu();
 
+    int initial_settings_subtab = 0;
+    std::string initial_section;
+    int active_tab = parse_initial_tab(lpCmdLine, initial_settings_subtab, initial_section);
+    std::string cmd_lower = lpCmdLine ? cl::win::to_lower_ascii(cl::win::wide_to_utf8(lpCmdLine)) : std::string();
+    bool has_explicit_nav = (cmd_lower.find("--tab=") != std::string::npos) ||
+                            (cmd_lower.find("--section=") != std::string::npos);
+    int initial_section_idx = initial_section.empty()
+        ? 0
+        : cl::ui::find_settings_module_index(initial_section);
+
     HANDLE hMutex = CreateMutexW(nullptr, TRUE, kMutexName);
     if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND existing = FindWindowW(kWndClass, nullptr);
         if (existing) {
             if (IsIconic(existing)) ShowWindow(existing, SW_RESTORE);
             SetForegroundWindow(existing);
+            if (has_explicit_nav) {
+                PostMessageW(existing, kMsgSwitchTab,
+                             static_cast<WPARAM>(active_tab),
+                             MAKELPARAM(initial_settings_subtab, initial_section_idx));
+            }
         }
         CloseHandle(hMutex);
         return 0;
     }
 
     int subtab_settings_req = -1;
-    int initial_settings_subtab = 0;
-    int active_tab = parse_initial_tab(lpCmdLine, initial_settings_subtab);
-    if (active_tab == 4 && initial_settings_subtab != 0) {
+    std::string settings_section_req = initial_section;
+    if (active_tab == 4) {
         subtab_settings_req = initial_settings_subtab;
     }
 
@@ -679,7 +725,7 @@ int cl::run_ui_main(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
             case 1: cl::ui::render_panel_apps(ui_state, snap); break;
             case 2: cl::ui::render_panel_hardware_ai(ui_state, snap); break;
             case 3: cl::ui::render_panel_storage(ui_state, snap); break;
-            case 4: cl::ui::render_panel_settings(ui_state, snap, subtab_settings_req); break;
+            case 4: cl::ui::render_panel_settings(ui_state, snap, subtab_settings_req, settings_section_req); break;
             default: cl::ui::render_panel_monitor(ui_state, snap); break;
         }
         ImGui::EndChild();
@@ -717,6 +763,19 @@ int cl::run_ui_main(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
             if (msg.message == WM_QUIT) done = true;
         }
         if (done) break;
+
+        if (g_pending_tab_req >= 0) {
+            active_tab = g_pending_tab_req;
+            subtab_settings_req = g_pending_subtab_req;
+            const auto& mods = cl::ui::all_settings_modules();
+            if (g_pending_section_idx >= 0 &&
+                g_pending_section_idx < static_cast<int>(mods.size())) {
+                settings_section_req = mods[g_pending_section_idx].id;
+            }
+            g_pending_tab_req = -1;
+            g_pending_subtab_req = -1;
+            g_pending_section_idx = -1;
+        }
 
         if (IsIconic(hwnd)) {
             if (!minimized_trimmed) {

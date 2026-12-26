@@ -34,6 +34,7 @@ private:
     static constexpr double kMinDeltaMs = 0.1;
     static constexpr double kMaxDeltaMs = 2000.0;
     static constexpr size_t kMinFramesForLow1Pct = 20;
+    static constexpr size_t kMinFramesForLow01Pct = 50;
 
     struct PidSourceState {
         FpsSourceKind active_source = FpsSourceKind::DxgKrnl;
@@ -64,7 +65,7 @@ private:
     void prune_stale_pids_locked(int64_t now_ms);
     bool should_switch_target_locked(uint32_t pid, int64_t now_ms) const;
     double compute_instant_fps_locked() const;
-    double compute_low_1pct_fps_locked() const;
+    double compute_low_pct_fps_locked(size_t min_frames, size_t divisor) const;
     static bool is_system_shell_process(std::string_view exe_name_lower);
     static const char* source_api_tag(FpsSourceKind source);
 
@@ -110,6 +111,8 @@ struct GameDetectInput {
     double fg_vram_mb = 0.0;
     int fg_gpu_pref = 0;
     bool etw_fg_active = false;
+    bool tracked_game_alive = true;
+    int64_t exit_sustain_ms = 3000;
 };
 
 class GameActivityDetector {
@@ -117,13 +120,18 @@ public:
     static bool is_excluded_non_game(std::string_view exe_name_lower);
     bool update(const GameDetectInput& in);
     bool in_game() const;
+    uint32_t tracked_game_pid() const;
+    bool last_update_exited_process() const;
     void reset();
 
 private:
     static constexpr int64_t kEnterSustainMs = 1500;
-    static constexpr int64_t kExitSustainMs = 4000;
+    static constexpr int64_t kMinExitSustainMs = 1000;
+    static constexpr int64_t kMaxExitSustainMs = 8000;
 
     bool in_game_ = false;
+    bool exited_process_ = false;
+    uint32_t tracked_game_pid_ = 0;
     bool has_true_since_ = false;
     bool has_false_since_ = false;
     int64_t true_since_ms_ = 0;
