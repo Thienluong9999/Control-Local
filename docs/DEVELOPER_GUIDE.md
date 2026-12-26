@@ -29,14 +29,15 @@ Control Local/
 ├── scripts/
 │   ├── build.ps1                    # CMake + MSVC Release/Debug builder (static /MT CRT)
 │   ├── install_elevated_task.ps1    # 1-time UAC setup for ControlLocalElevated
-│   ├── set_autostart.ps1            # Enable/disable HKCU Run auto-start for cl_daemon.exe
-│   └── package_release.ps1          # Package standalone portable Release .zip
+│   ├── set_autostart.ps1            # Enable/disable HKCU Run auto-start for ControlLocal.exe --daemon
+│   └── package_release.ps1          # Package standalone portable Release .zip (single ControlLocal.exe)
 ├── src/
+│   ├── main_app.cpp                 # Multi-call entry point (--daemon / --ui / --elevated)
 │   ├── common/                      # Shared types, config loader, IPC, storage_match.hpp, Win32 helpers
 │   ├── controllers/                 # 8 IHwController implementations + registry
 │   ├── daemon/                      # Telemetry, Tiny-ML, SafetyGuard, AiBridge, StorageScanner, Tray/HUD
-│   ├── elevated/                    # cl_elevated.exe (strictly allowlisted, read-only storage)
-│   └── ui/                          # DX11 + Dear ImGui dashboard & panels (4 main tabs + Settings/Logs)
+│   ├── elevated/                    # --elevated mode (strictly allowlisted, read-only storage)
+│   └── ui/                          # --ui mode: DX11 + Dear ImGui dashboard & panels (4 main tabs + Settings/Logs)
 ├── tests/                           # C++ unit & regression tests (CTest)
 └── tools/
     └── train_gatekeeper.py          # Hardware-adaptive offline GBDT trainer (--ram-gb, --vram-mb)
@@ -73,7 +74,7 @@ To add a new panel:
 1. Create `src/ui/panels/panel_<name>.cpp` following the pattern in `src/ui/ui_state.hpp` (CMake auto-globs `src/ui/panels/*.cpp`).
 2. Add the sidebar entry and tab dispatch in `src/ui/main_ui.cpp` (plus optional `--tab=<name>` CLI support).
 3. Use `ImGuiListClipper` for any table or list that can exceed ~50 rows.
-4. Never call Win32 privileged APIs or filesystem deletion directly from `cl_ui.exe` — always go through `cl::ipc::IpcClient`.
+4. Never call Win32 privileged APIs or filesystem deletion directly from `src/ui/` — always go through `cl::ipc::IpcClient`.
 
 ### D. Adding a Tiny-ML Feature / Retraining
 1. Update `TinyGatekeeper::extract_features()` in `src/daemon/tiny_ml.cpp` and `csv_header()` if changing feature count.
@@ -85,11 +86,11 @@ To add a new panel:
    python tools/train_gatekeeper.py --cold-start --ram-gb 16 --vram-mb 8192 --pure-python
    ```
 
-### E. Adding an Allowlisted `cl_elevated.exe` Command
+### E. Adding an Allowlisted Elevated Command (`ControlLocal.exe --elevated`)
 1. Add a strictly scoped command handler in `src/elevated/main_elevated.cpp` (both `--from-task` JSON dispatch and optional CLI flag for testing).
 2. Validate the request `nonce`, parameters, and allowlist before performing any operation.
-3. Keep storage commands **strictly read-only** — never add `DeleteFileW`, `RemoveDirectoryW`, or `SHFileOperationW` to `cl_elevated.exe`.
-4. Write compact JSON output and exit immediately so `cl_elevated.exe` retains 0 MB RAM.
+3. Keep storage commands **strictly read-only** — never add `DeleteFileW`, `RemoveDirectoryW`, or `SHFileOperationW` to `src/elevated/main_elevated.cpp`.
+4. Write compact JSON output and exit immediately so the elevated process retains 0 MB RAM.
 
 ---
 
@@ -107,7 +108,7 @@ ctest --test-dir "build" --output-on-failure
 powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\package_release.ps1"
 
 # Check daemon RAM footprint (target: < 15 MB idle, 0 MiB dGPU VRAM)
-Get-Process cl_daemon -ErrorAction SilentlyContinue | Select-Object Name, @{N='RAM_MB';E={[math]::Round($_.WorkingSet64/1MB,1)}}
+Get-Process ControlLocal -ErrorAction SilentlyContinue | Select-Object Name, Id, @{N='RAM_MB';E={[math]::Round($_.WorkingSet64/1MB,1)}}
 nvidia-smi --query-gpu=memory.used,memory.free,utilization.gpu --format=csv
 ```
 
@@ -126,7 +127,7 @@ nvidia-smi --query-gpu=memory.used,memory.free,utilization.gpu --format=csv
    - `SetWindowsHook` / global keyboard-mouse hooks
    - `CreateRemoteThread` or DLL injection
 3. **Storage & Privilege Separation:**
-   - `cl_elevated.exe` MUST contain zero file-deletion APIs.
+   - `src/elevated/main_elevated.cpp` MUST contain zero user file-deletion APIs.
    - `storage/delete_paths` MUST reject any `origin != "user"` and validate every canonical path via `SafetyGuard::is_path_safe_to_delete()`.
    - Permanent deletion MUST require both `permanent: true` and `confirm_permanent: true`.
 4. **Public Repository Hygiene:** Never commit personal paths, local overrides (`config/rules.local.json`, `config/ai_profiles.local.json`), logs (`logs/`), runtime state (`data/`), or machine-specific hardware/app names.

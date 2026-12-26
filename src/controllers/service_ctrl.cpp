@@ -33,8 +33,8 @@ public:
 
     std::vector<ActionSpec> supported_actions() const override {
         return {
-            {"service", "start_service", SafetyTier::Tier1AutoNotify, "Start allowlisted service via cl_elevated.exe"},
-            {"service", "stop_service", SafetyTier::Tier1AutoNotify, "Stop allowlisted service via cl_elevated.exe"},
+            {"service", "start_service", SafetyTier::Tier1AutoNotify, "Start allowlisted service via ControlLocal.exe --elevated"},
+            {"service", "stop_service", SafetyTier::Tier1AutoNotify, "Stop allowlisted service via ControlLocal.exe --elevated"},
             {"service", "query_services", SafetyTier::Tier0Auto, "Query status of allowlisted services"},
         };
     }

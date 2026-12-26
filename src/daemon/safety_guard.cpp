@@ -19,7 +19,7 @@ constexpr const char* kSystemDenyList[] = {
     "system", "idle", "registry",
     "smss.exe", "csrss.exe", "wininit.exe", "services.exe",
     "lsass.exe", "svchost.exe", "dwm.exe", "explorer.exe",
-    "audiodg.exe", "cl_daemon.exe", "cl_elevated.exe"
+    "audiodg.exe", "controllocal.exe", "cl_daemon.exe", "cl_elevated.exe"
 };
 
 constexpr const char* kHardAntiCheatExact[] = {

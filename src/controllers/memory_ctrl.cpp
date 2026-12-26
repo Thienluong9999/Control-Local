@@ -43,7 +43,7 @@ public:
         return {
             {"memory", "trim_process", SafetyTier::Tier0Auto, "Trim working set of a non-protected process"},
             {"memory", "trim_background_apps", SafetyTier::Tier0Auto, "Trim working sets of eligible background processes"},
-            {"memory", "purge_standby", SafetyTier::Tier1AutoNotify, "Purge Windows standby list via cl_elevated.exe"},
+            {"memory", "purge_standby", SafetyTier::Tier1AutoNotify, "Purge Windows standby list via ControlLocal.exe --elevated"},
         };
     }
 

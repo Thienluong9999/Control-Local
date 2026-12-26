@@ -11,13 +11,13 @@
 
     { "controller": "memory", "action": "trim_process", "default_tier": 0, "description": "Empty working set of a non-protected background process" },
     { "controller": "memory", "action": "trim_background_apps", "default_tier": 0, "description": "Trim working sets of eligible background processes above min_mb" },
-    { "controller": "memory", "action": "purge_standby", "default_tier": 1, "description": "Purge Windows standby memory list via cl_elevated.exe" },
+    { "controller": "memory", "action": "purge_standby", "default_tier": 1, "description": "Purge Windows standby memory list via ControlLocal.exe --elevated" },
 
     { "controller": "power", "action": "set_plan", "default_tier": 0, "description": "Switch Windows power plan (high_perf|balanced|power_saver)" },
     { "controller": "power", "action": "set_transparency", "default_tier": 0, "description": "Toggle Windows transparency effects (0|1)" },
 
-    { "controller": "service", "action": "start_service", "default_tier": 1, "description": "Start an optional allowlisted Windows service via cl_elevated.exe" },
-    { "controller": "service", "action": "stop_service", "default_tier": 1, "description": "Stop an optional allowlisted Windows service via cl_elevated.exe" },
+    { "controller": "service", "action": "start_service", "default_tier": 1, "description": "Start an optional allowlisted Windows service via ControlLocal.exe --elevated" },
+    { "controller": "service", "action": "stop_service", "default_tier": 1, "description": "Stop an optional allowlisted Windows service via ControlLocal.exe --elevated" },
     { "controller": "service", "action": "query_services", "default_tier": 0, "description": "Query status of optional allowlisted Windows services" },
 
     { "controller": "bg_apps", "action": "set_eco_qos", "default_tier": 0, "description": "Enable or disable Win11 Efficiency Mode (EcoQoS) for a background PID" },

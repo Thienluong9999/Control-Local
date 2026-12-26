@@ -475,7 +475,7 @@ private:
                 } else {
                     std::lock_guard<std::mutex> lk(data_mtx_);
                     data_.connected = false;
-                    data_.last_error = resp.value("error", "Mất kết nối với cl_daemon.exe");
+                    data_.last_error = resp.value("error", "Mất kết nối với dịch vụ nền ControlLocal.exe");
                     next_snap_ms = ui_now_ms() + 1500;
                 }
             }

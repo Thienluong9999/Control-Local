@@ -4,17 +4,17 @@ This document describes the runtime architecture, privilege boundaries, IPC cont
 
 ---
 
-## 1. 3-Process Architecture & Privilege Boundaries
+## 1. Single-EXE Multi-Call Architecture & 3-Process Privilege Boundaries
 
-Control Local is intentionally split into three small native C++20 executables to minimize idle RAM, keep the dGPU completely idle, and isolate elevated privileges:
+Control Local ships as **one standalone native C++20 binary (`ControlLocal.exe`)** that dispatches in `src/main_app.cpp` into three isolated runtime process roles (with `/DELAYLOAD` on `d3d11.dll`, `d3dcompiler_47.dll`, `dwmapi.dll`, and `comdlg32.dll` so background and elevated processes never load graphics DLLs):
 
 ```mermaid
 flowchart TB
-    subgraph USER_UI["cl_ui.exe (User-Mode, On-Demand, Integrated GPU)"]
+    subgraph USER_UI["ControlLocal.exe --ui (User-Mode, On-Demand, Integrated GPU)"]
         DASH["DX11 + Dear ImGui Dashboard\n4 Main Tabs + Settings/Logs (exits on close -> 0 MB RAM)"]
     end
 
-    subgraph USER_DAEMON["cl_daemon.exe (User-Mode, Persistent, ~6-10 MB RAM, 0 MiB VRAM)"]
+    subgraph USER_DAEMON["ControlLocal.exe --daemon (User-Mode, Persistent, ~6-10 MB RAM, 0 MiB VRAM)"]
         IPC["Named Pipe IPC Server\n\\\\.\\pipe\\ControlLocalIPC"]
         TEL["Telemetry (Win32 + PDH + DXGI + NVML)"]
         ML["Tiny-ML Gatekeeper\n16-Feature GBDT (zero Python)"]
@@ -25,7 +25,7 @@ flowchart TB
         HUD["System Tray + Mini Hardware Bar (Ctrl+Alt+H)"]
     end
 
-    subgraph ELEV["cl_elevated.exe (Scheduled Task, On-Demand, Zero Persistent RAM)"]
+    subgraph ELEV["ControlLocal.exe --elevated --from-task (Scheduled Task, On-Demand, Zero Persistent RAM)"]
         ALLOW["Strictly Allowlisted Commands:\n1. purge-standby\n2. service start|stop (allowlisted only)\n3. storage-deep-scan (READ-ONLY NTFS MFT / FindFirstFileExW)"]
     end
 
@@ -43,11 +43,11 @@ flowchart TB
 ```
 
 ### Privilege Guarantees
-| Binary | Privilege | Lifetime | Storage Access |
+| Runtime Role (`ControlLocal.exe`) | Privilege | Lifetime | Storage Access |
 |---|---|---|---|
-| `cl_daemon.exe` | Standard User | Persistent (background) | User-mode read + `origin == "user"` only delete via `SafetyGuard` |
-| `cl_ui.exe` | Standard User | On-demand (closes cleanly) | None directly (IPC client only) |
-| `cl_elevated.exe` | Highest (1-time Scheduled Task) | Runs 1 command & exits | **Strictly READ-ONLY** (`GENERIC_READ` + `FSCTL_ENUM_USN_DATA`, zero user-file deletion APIs; only consumes its own `data/elevated_req.json` nonce file) |
+| Default / `--daemon` | Standard User | Persistent (background) | User-mode read + `origin == "user"` only delete via `SafetyGuard` |
+| `--ui` | Standard User | On-demand (closes cleanly) | None directly (IPC client only) |
+| `--elevated --from-task` | Highest (1-time Scheduled Task) | Runs 1 command & exits | **Strictly READ-ONLY** (`GENERIC_READ` + `FSCTL_ENUM_USN_DATA`, zero user-file deletion APIs; only consumes its own `data/elevated_req.json` nonce file) |
 
 ---
 
@@ -163,7 +163,7 @@ All actions route through `ControllerRegistry` (`src/controllers/controller_regi
   1. Group by exact `uint64_t` file size (unique sizes discarded with 0 disk reads).
   2. Partial 64-bit FNV-1a hash of the first 16 KB + last 16 KB (max 32 KB read per candidate).
   3. Streaming full **SHA-256 via Windows CNG (`bcrypt.dll`)** using `FILE_FLAG_SEQUENTIAL_SCAN` and a single reusable 256 KB buffer.
-- **Read-Only Admin Deep Scan (`cl_elevated.exe`):**
+- **Read-Only Admin Deep Scan (`ControlLocal.exe --elevated`):**
   - **Filename Search:** Opens volume `\\.\<Drive>:` with `GENERIC_READ` and enumerates NTFS MFT via `FSCTL_ENUM_USN_DATA` (with fallback to elevated `FindFirstFileExW` on non-NTFS volumes). Calls `GetFileAttributesExW` only on the top `<= 200` matched paths.
   - **Size / Junk / Large Scan:** Uses elevated parallel `FindFirstFileExW` because `WIN32_FIND_DATAW` returns size and timestamp in one batched syscall.
   - Writes compact JSON (`< 128 KB`) matching the request `nonce` and exits immediately.

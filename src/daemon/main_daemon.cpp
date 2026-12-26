@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/app_modes.hpp"
 #include "common/config.hpp"
 #include "common/ipc.hpp"
 #include "common/types.hpp"
@@ -321,12 +322,13 @@ struct DaemonApp {
     }
 
     void launch_ui(const std::string& extra_args = "") {
-        auto ui_exe = win::exe_dir() / L"cl_ui.exe";
-        if (!std::filesystem::exists(ui_exe)) {
-            tray.show_notification("Control Local", "cl_ui.exe not built yet.");
+        wchar_t self_buf[MAX_PATH * 4]{};
+        DWORD n = GetModuleFileNameW(nullptr, self_buf, static_cast<DWORD>(std::size(self_buf)));
+        if (n == 0) {
+            tray.show_notification("Control Local", "Failed to locate ControlLocal.exe.");
             return;
         }
-        std::wstring cmd = L"\"" + ui_exe.wstring() + L"\"";
+        std::wstring cmd = L"\"" + std::wstring(self_buf, n) + L"\" --ui";
         if (!extra_args.empty()) {
             cmd += L" " + win::utf8_to_wide(extra_args);
         }
@@ -340,23 +342,17 @@ struct DaemonApp {
     }
 
     static void close_ui_gracefully() {
-        auto pids = win::find_pids_by_name("cl_ui.exe");
-        if (pids.empty()) return;
-        for (uint32_t pid : pids) {
-            struct CloseCtx { uint32_t pid; } cc{pid};
-            EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
-                auto* c = reinterpret_cast<CloseCtx*>(lp);
-                DWORD wpid = 0;
-                GetWindowThreadProcessId(hwnd, &wpid);
-                if (wpid == c->pid) PostMessageW(hwnd, WM_CLOSE, 0, 0);
-                return TRUE;
-            }, reinterpret_cast<LPARAM>(&cc));
-        }
+        HWND ui_hwnd = FindWindowW(L"ControlLocalMainUiWnd", nullptr);
+        if (!ui_hwnd) return;
+        DWORD wpid = 0;
+        GetWindowThreadProcessId(ui_hwnd, &wpid);
+        if (wpid == 0 || wpid == GetCurrentProcessId()) return;
+        PostMessageW(ui_hwnd, WM_CLOSE, 0, 0);
         for (int i = 0; i < 10; ++i) {
-            if (win::find_pids_by_name("cl_ui.exe").empty()) return;
+            if (!win::is_process_running(wpid)) return;
             Sleep(100);
         }
-        win::kill_processes_by_name_fast("cl_ui.exe");
+        win::terminate_process_fast(wpid, 0);
     }
 
     ActionResult submit_action(const ActionRequest& req) {
@@ -930,6 +926,7 @@ struct DaemonApp {
             for (const auto& p : cached_procs) {
                 std::string bname = win::basename_lower(p.name.empty() ? p.exe_path : p.name);
                 bool is_self_or_local_ai = (bname == "llama-server.exe" || bname == "litellm.exe" ||
+                                            bname == "controllocal.exe" ||
                                             bname == "cl_ui.exe" || bname == "cl_daemon.exe");
                 if (!p.is_system_protected && !p.user_pinned && !is_self_or_local_ai && p.category == "unknown" &&
                     (p.ram_mb > 350.0 || p.vram_mb > 250.0)) {
@@ -1101,10 +1098,15 @@ struct DaemonApp {
 
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+int cl::run_daemon_main(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLine, int nCmdShow) {
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\ControlLocalDaemonSingleton");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         if (mutex) CloseHandle(mutex);
+        // If user double-clicked ControlLocal.exe while daemon is already running, open/focus Dashboard
+        std::string cl_lower = lpCmdLine ? cl::win::to_lower_ascii(cl::win::wide_to_utf8(lpCmdLine)) : std::string();
+        if (cl_lower.find("--daemon") == std::string::npos && cl_lower.find("--autostart") == std::string::npos) {
+            return cl::run_ui_main(hInstance, hPrevInstance, lpCmdLine, nCmdShow);
+        }
         return 0;
     }
 

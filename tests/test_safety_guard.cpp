@@ -71,6 +71,7 @@ int main() {
     CL_CHECK(cl::SafetyGuard::is_system_deny_listed("C:\\Windows\\System32\\csrss.exe"));
     CL_CHECK(cl::SafetyGuard::is_system_deny_listed("dwm.exe"));
     CL_CHECK(cl::SafetyGuard::is_system_deny_listed("explorer.exe"));
+    CL_CHECK(cl::SafetyGuard::is_system_deny_listed("ControlLocal.exe"));
     CL_CHECK(cl::SafetyGuard::is_system_deny_listed("cl_daemon.exe"));
     CL_CHECK(cl::SafetyGuard::is_system_deny_listed("cl_elevated.exe"));
     CL_CHECK(!cl::SafetyGuard::is_system_deny_listed("notepad.exe"));

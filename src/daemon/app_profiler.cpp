@@ -26,7 +26,7 @@ std::string heuristic_category(const std::string& exe_path) {
         return "media";
     }
     if (base == "lively.exe" || base == "msedgewebview2.exe" || base == "onedrive.exe" ||
-        base == "desktopeditors.exe" || base == "cl_ui.exe") {
+        base == "desktopeditors.exe" || base == "controllocal.exe" || base == "cl_ui.exe") {
         return "background";
     }
     if (base == "blender.exe" || base == "obs64.exe" || base == "premiere.exe" ||

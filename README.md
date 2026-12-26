@@ -10,10 +10,11 @@
 
 ## Key Features
 
-- **Ultra-Low Footprint:**
-  - `cl_daemon.exe` idles around **~6–10 MB RAM** and **0 MiB dGPU VRAM** (headless, zero polling waste).
-  - `cl_ui.exe` runs only when you open the Dashboard, rendered on the **integrated GPU** via DirectX 11 + Dear ImGui, and exits cleanly when closed.
-  - `cl_elevated.exe` runs only on demand via a 1-time Scheduled Task and exits immediately (**0 MB retained RAM**).
+- **Single-EXE Multi-Call Design & Ultra-Low Footprint:**
+  - Ships as **one standalone native binary: `ControlLocal.exe`** (static `/MT` CRT, zero VC++ Redistributables required), dispatching into 3 isolated runtime roles via CLI flags while delay-loading DX11/UI DLLs:
+  - **Background Daemon (`ControlLocal.exe` / `--daemon`):** idles around **~6–10 MB RAM** and **0 MiB dGPU VRAM** (headless, zero polling waste, DX11 never loaded). Double-clicking `ControlLocal.exe` while the daemon is already running automatically opens/focuses the Dashboard.
+  - **Dashboard UI (`ControlLocal.exe --ui`):** runs only when you open the Dashboard, rendered on the **integrated GPU** via DirectX 11 + Dear ImGui, and exits cleanly when closed (**0 MB retained RAM**).
+  - **Elevated Helper (`ControlLocal.exe --elevated --from-task`):** runs only on demand via a 1-time Scheduled Task and exits immediately (**0 MB retained RAM**).
 - **Automatic First-Run Hardware Calibration:**
   - On first launch, Control Local detects your machine's real physical RAM and dGPU VRAM and automatically calibrates safe thresholds (`ram_warn_gb = 70%`, `ram_critical_gb = 88%`, plus `self_shed_ram_free_gb`, `wake_ai_min_ram_free_gb`, and `wake_ai_min_vram_free_mb`).
   - Calibrated values are saved to gitignored **`config/rules.local.json`**, so upgrades and Git pulls never overwrite your machine's settings.
@@ -32,7 +33,7 @@
   - Parallel C++20 Win32 scanner (`FindFirstFileExW` + bounded heaps, `< 4 MB` peak RAM).
   - 3-stage exact duplicate detection (size -> partial FNV-1a -> hardware-accelerated CNG SHA-256).
   - Zero persistent disk index; fast in-RAM session search (`multi-token`, `*.ext`, `ext:`, `>100MB`, `>30d`).
-  - Optional **Read-Only Admin Deep Scan / NTFS MFT Search** via `cl_elevated.exe` (strictly read-only — **zero file-deletion code**).
+  - Optional **Read-Only Admin Deep Scan / NTFS MFT Search** via `ControlLocal.exe --elevated` (strictly read-only — **zero file-deletion code**).
   - Deletion is strictly **user-initiated only** (`origin == "user"`), defaulting to **Recycle Bin** with an explicit confirmation checkbox required for **Permanent Delete**.
 
 ---
@@ -67,11 +68,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\package_release.ps1
 This packages the binaries, public templates, and scripts while excluding local overrides (`config/rules.local.json`, `config/ai_profiles.local.json`), logs, and runtime state.
 
 ### Start Control Local
-- Launch `build\cl_daemon.exe` to start the background tray icon and Mini Hardware Bar.
-- Right-click the tray icon -> **Open Dashboard** (or run `build\cl_ui.exe`).
+- Launch `build\ControlLocal.exe` (or double-click `ControlLocal.exe` in a portable folder) to start the background tray icon and Mini Hardware Bar.
+- Double-click `ControlLocal.exe` again anytime, click **UI** on the Mini Bar, or right-click the tray icon -> **Mở Full UI** (or run `build\ControlLocal.exe --ui`).
 
 ### Always Run with Windows (Auto-Start on Logon)
-To have **Control Local** start silently in the background every time you sign into Windows (only `cl_daemon.exe` runs at ~5–10 MB RAM, **0 MiB dGPU VRAM**; `cl_ui.exe` only opens when you need it):
+To have **Control Local** start silently in the background every time you sign into Windows (only the daemon process `ControlLocal.exe --daemon` runs at ~5–10 MB RAM, **0 MiB dGPU VRAM**; `--ui` only opens when you need it):
 
 - **Option 1 — Helper script (recommended):**
   ```powershell
@@ -83,10 +84,10 @@ To have **Control Local** start silently in the background every time you sign i
   ```
 - **Option 2 — Manual PowerShell (`HKCU\...\Run`, no Admin required):**
   ```powershell
-  Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "ControlLocalDaemon" -Value "`"$PWD\build\cl_daemon.exe`""
+  Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "ControlLocalDaemon" -Value "`"$PWD\build\ControlLocal.exe`" --daemon"
   ```
 - **Option 3 — Startup folder (`shell:startup`):**
-  Press `Win + R` -> type `shell:startup` -> place a shortcut pointing to `build\cl_daemon.exe`.
+  Press `Win + R` -> type `shell:startup` -> place a shortcut pointing to `build\ControlLocal.exe --daemon`.
 
 > **Tip:** You can also enable/disable `ControlLocalDaemon` anytime in **Tab 2 (`Ứng dụng` → `Khởi động`)** or **Task Manager → Startup apps**.
 
@@ -205,7 +206,7 @@ Control Local keeps personal paths out of Git. Configure your own models and scr
 - No memory injection, no process handle elevation, no kernel drivers.
 - Immutable deny-list protects Windows core binaries, Anti-Cheat engines (`vgc.exe`, `EasyAntiCheat*.exe`, `BEService.exe`, `SGuard64.exe`, `ACE-Guard*`, etc.), foreground apps, and `user_pinned` apps.
 - Storage deletion blocks drive roots, UNC/device paths, `..` traversal, symlinks/junctions, `C:\Windows` (except `Temp`), `Program Files`, `.ssh`, `.gnupg`, `.aws`, `.git`, Control Local's own folder, and active executables.
-- `cl_elevated.exe` is strictly allowlisted and **READ-ONLY** for storage operations.
+- `ControlLocal.exe --elevated` is strictly allowlisted and **READ-ONLY** for storage operations.
 
 ---
 

@@ -25,14 +25,7 @@ add_library(cl_common STATIC
 target_include_directories(cl_common PUBLIC ${COMMON_INCLUDE_DIRS})
 target_link_libraries(cl_common PUBLIC advapi32 shell32 psapi)
 
-# Elevated least-privilege helper (WIN32 subsystem, zero console flash)
-add_executable(cl_elevated WIN32
-    src/elevated/main_elevated.cpp
-)
-target_include_directories(cl_elevated PRIVATE ${COMMON_INCLUDE_DIRS})
-target_link_libraries(cl_elevated PRIVATE cl_common advapi32 bcrypt shell32)
-
-# Core daemon library (shared between cl_daemon and unit tests)
+# Core daemon library (shared between ControlLocal and unit tests)
 add_library(cl_core STATIC
     src/controllers/gpu_routing_ctrl.cpp
     src/controllers/local_ai_ctrl.cpp
@@ -53,33 +46,43 @@ add_library(cl_core STATIC
 target_include_directories(cl_core PUBLIC ${COMMON_INCLUDE_DIRS})
 target_link_libraries(cl_core PUBLIC cl_common advapi32 bcrypt dxgi ole32 pdh powrprof psapi shell32 user32 winhttp)
 
-# Background tray + Mini Hardware Bar daemon (WIN32 subsystem, zero console flash)
-add_executable(cl_daemon WIN32
+# Unified multi-call single executable: ControlLocal.exe
+#   ControlLocal.exe                 -> Background daemon (Tray + Mini Bar); opens UI if daemon already running
+#   ControlLocal.exe --daemon        -> Background daemon only (used by HKCU\Run autostart)
+#   ControlLocal.exe --ui [--tab=..] -> Full DX11 + Dear ImGui Dashboard on iGPU (exits completely on close)
+#   ControlLocal.exe --elevated ...  -> Least-privilege Scheduled Task helper (runs 1 allowlisted command & exits)
+file(GLOB UI_PANEL_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/panels/*.cpp")
+add_executable(ControlLocal WIN32
+    src/main_app.cpp
     src/daemon/tray_and_hud.cpp
     src/daemon/main_daemon.cpp
+    src/elevated/main_elevated.cpp
+    src/ui/main_ui.cpp
+    ${UI_PANEL_SOURCES}
+    third_party/imgui/imgui.cpp
+    third_party/imgui/imgui_draw.cpp
+    third_party/imgui/imgui_tables.cpp
+    third_party/imgui/imgui_widgets.cpp
+    third_party/imgui/backends/imgui_impl_win32.cpp
+    third_party/imgui/backends/imgui_impl_dx11.cpp
 )
-target_include_directories(cl_daemon PRIVATE ${COMMON_INCLUDE_DIRS})
-target_link_libraries(cl_daemon PRIVATE cl_core gdi32 user32 shell32 psapi)
-
-# Pre-wired Full Dashboard UI target (built in Phase 4 when src/ui/main_ui.cpp exists)
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/main_ui.cpp")
-    file(GLOB UI_PANEL_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/panels/*.cpp")
-    add_executable(cl_ui WIN32
-        src/ui/main_ui.cpp
-        ${UI_PANEL_SOURCES}
-        third_party/imgui/imgui.cpp
-        third_party/imgui/imgui_draw.cpp
-        third_party/imgui/imgui_tables.cpp
-        third_party/imgui/imgui_widgets.cpp
-        third_party/imgui/backends/imgui_impl_win32.cpp
-        third_party/imgui/backends/imgui_impl_dx11.cpp
+target_include_directories(ControlLocal PRIVATE
+    ${COMMON_INCLUDE_DIRS}
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui/backends"
+)
+target_link_libraries(ControlLocal PRIVATE
+    cl_core
+    advapi32 bcrypt comdlg32 d3d11 d3dcompiler delayimp dwmapi dxgi gdi32 psapi shell32 user32
+)
+if(MSVC)
+    # Delay-load UI-only DLLs so daemon and elevated modes never load DX11/DWM/ComDlg into memory
+    target_link_options(ControlLocal PRIVATE
+        /DELAYLOAD:d3d11.dll
+        /DELAYLOAD:d3dcompiler_47.dll
+        /DELAYLOAD:dwmapi.dll
+        /DELAYLOAD:comdlg32.dll
     )
-    target_include_directories(cl_ui PRIVATE
-        ${COMMON_INCLUDE_DIRS}
-        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui"
-        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui/backends"
-    )
-    target_link_libraries(cl_ui PRIVATE cl_common d3d11 dxgi d3dcompiler dwmapi gdi32 user32 shell32 comdlg32)
 endif()
 
 # Unit tests & CTest

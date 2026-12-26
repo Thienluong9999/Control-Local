@@ -15,16 +15,16 @@ if ($Disable) {
 }
 
 if ([string]::IsNullOrWhiteSpace($ExePath)) {
-    $portable = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\cl_daemon.exe"))
-    $built = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\build\cl_daemon.exe"))
+    $portable = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\ControlLocal.exe"))
+    $built = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\build\ControlLocal.exe"))
     $ExePath = if (Test-Path $portable) { $portable } else { $built }
 }
 
 if (-not (Test-Path $ExePath)) {
-    throw "cl_daemon.exe not found at: $ExePath. Run scripts\build.ps1 first."
+    throw "ControlLocal.exe not found at: $ExePath. Run scripts\build.ps1 first."
 }
 
-Set-ItemProperty -Path $RunKey -Name $Name -Value "`"$ExePath`""
+Set-ItemProperty -Path $RunKey -Name $Name -Value "`"$ExePath`" --daemon"
 
 # Ensure Windows Task Manager StartupApproved flag is set to enabled (0x02)
 if (Test-Path $ApprovedKey) {
@@ -33,5 +33,5 @@ if (Test-Path $ApprovedKey) {
     Set-ItemProperty -Path $ApprovedKey -Name $Name -Value $bytes -Type Binary -ErrorAction SilentlyContinue
 }
 
-Write-Host "Enabled auto-start: $Name -> `"$ExePath`""
-Write-Host "You can toggle or disable it anytime from Tab 3 (Background & Startup), Task Manager, or with -Disable."
+Write-Host "Enabled auto-start: $Name -> `"$ExePath`" --daemon"
+Write-Host "You can toggle or disable it anytime from Tab 2 (Apps -> Startup), Task Manager, or with -Disable."

@@ -11,7 +11,7 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
 }
 
 $BuildDir = Join-Path $Root "build"
-foreach ($exe in @("cl_daemon.exe", "cl_ui.exe", "cl_elevated.exe")) {
+foreach ($exe in @("ControlLocal.exe")) {
     if (-not (Test-Path (Join-Path $BuildDir $exe))) {
         throw "Missing $exe in $BuildDir. Run scripts\build.ps1 -Config Release first."
     }
@@ -27,8 +27,8 @@ if (Test-Path $StageDir) { Remove-Item $StageDir -Recurse -Force }
 if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
-# Binaries (flat layout supported by win::project_root() and scripts)
-foreach ($exe in @("cl_daemon.exe", "cl_ui.exe", "cl_elevated.exe")) {
+# Single unified multi-call binary (flat layout supported by win::project_root() and scripts)
+foreach ($exe in @("ControlLocal.exe")) {
     Copy-Item (Join-Path $BuildDir $exe) (Join-Path $StageDir $exe) -Force
 }
 

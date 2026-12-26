@@ -18,6 +18,7 @@
 #include <backends/imgui_impl_dx11.h>
 #include <backends/imgui_impl_win32.h>
 
+#include "common/app_modes.hpp"
 #include "common/win_utils.hpp"
 #include "ui/ui_state.hpp"
 
@@ -453,7 +454,7 @@ void render_status_bar(cl::ui::UiState& state, const cl::ui::UiSnapshotData& sna
 
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLine, int nCmdShow) {
+int cl::run_ui_main(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLine, int nCmdShow) {
     (void)hPrevInstance;
     pin_self_to_igpu();
 
@@ -575,7 +576,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
             ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.32f, 0.12f, 0.12f, 1.0f));
             ImGui::BeginChild("OfflineBanner", ImVec2(0.0f, 34.0f), ImGuiChildFlags_Borders,
                               ImGuiWindowFlags_NoScrollbar);
-            cl::ui::draw_badge("Chưa kết nối được cl_daemon.exe. Hãy đảm bảo daemon đang chạy.",
+            cl::ui::draw_badge("Chưa kết nối được dịch vụ nền ControlLocal.exe. Hãy đảm bảo ControlLocal.exe đang chạy.",
                                ImVec4(1.0f, 0.85f, 0.85f, 1.0f));
             ImGui::EndChild();
             ImGui::PopStyleColor();

@@ -19,6 +19,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/app_modes.hpp"
 #include "common/config.hpp"
 #include "common/storage_match.hpp"
 #include "common/types.hpp"
@@ -627,7 +628,7 @@ int handle_from_task(const std::filesystem::path& root) {
 
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+int cl::run_elevated_main(HINSTANCE, HINSTANCE, PWSTR, int) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv || argc < 2) {
@@ -637,9 +638,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) {
-        args.push_back(cl::win::wide_to_utf8(argv[i]));
+        std::string a = cl::win::wide_to_utf8(argv[i]);
+        if (args.empty() && cl::win::to_lower_ascii(a) == "--elevated") {
+            continue;
+        }
+        args.push_back(std::move(a));
     }
     LocalFree(argv);
+    if (args.empty()) {
+        return 1;
+    }
 
     auto root = cl::win::project_root();
     auto allowlist = cl::load_safety_allowlist(root);

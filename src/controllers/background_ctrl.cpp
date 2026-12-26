@@ -216,8 +216,8 @@ public:
                 std::string b = win::basename_lower(check_name);
                 if (b == "system" || b == "idle" || b == "registry" || b == "smss.exe" || b == "csrss.exe" ||
                     b == "wininit.exe" || b == "services.exe" || b == "lsass.exe" || b == "svchost.exe" ||
-                    b == "dwm.exe" || b == "explorer.exe" || b == "audiodg.exe" || b == "cl_daemon.exe" ||
-                    b == "cl_elevated.exe" || b == "vgc.exe" || b == "vgtray.exe" || b == "easyanticheat.exe" ||
+                    b == "dwm.exe" || b == "explorer.exe" || b == "audiodg.exe" || b == "controllocal.exe" ||
+                    b == "cl_daemon.exe" || b == "cl_elevated.exe" || b == "vgc.exe" || b == "vgtray.exe" || b == "easyanticheat.exe" ||
                     b == "easyanticheat_eos.exe" || b == "beservice.exe" || b == "sguard64.exe" ||
                     b == "sguardsvc64.exe" || b.rfind("ace-guard", 0) == 0) {
                     return {false, false, "", "Blocked: system or anti-cheat protected process", ""};
