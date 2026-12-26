@@ -1,10 +1,12 @@
 #include "common/app_modes.hpp"
 #include "common/win_utils.hpp"
+#include "daemon/fps_etw.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <lm.h>
 #include <sddl.h>
 #include <shellapi.h>
 
@@ -156,6 +158,41 @@ void delete_elevated_task_if_present() {
     }
 }
 
+void add_current_user_to_perf_log_users() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return;
+    DWORD len = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &len);
+    if (len == 0) {
+        CloseHandle(token);
+        return;
+    }
+    std::vector<BYTE> user_buf(len);
+    if (!GetTokenInformation(token, TokenUser, user_buf.data(), len, &len)) {
+        CloseHandle(token);
+        return;
+    }
+    CloseHandle(token);
+
+    // Resolve Performance Log Users via well-known SID S-1-5-32-559 for localized Windows builds.
+    PSID group_sid = nullptr;
+    if (!ConvertStringSidToSidW(L"S-1-5-32-559", &group_sid) || !group_sid) return;
+
+    wchar_t group_name[256]{};
+    wchar_t domain_name[256]{};
+    DWORD gn_len = static_cast<DWORD>(std::size(group_name));
+    DWORD dn_len = static_cast<DWORD>(std::size(domain_name));
+    SID_NAME_USE sid_use = SidTypeUnknown;
+    BOOL resolved = LookupAccountSidW(nullptr, group_sid, group_name, &gn_len, domain_name, &dn_len, &sid_use);
+    LocalFree(group_sid);
+    if (!resolved || group_name[0] == L'\0') return;
+
+    auto* tu = reinterpret_cast<TOKEN_USER*>(user_buf.data());
+    LOCALGROUP_MEMBERS_INFO_0 member{};
+    member.lgrmi0_sid = tu->User.Sid;
+    NetLocalGroupAddMembers(nullptr, group_name, 0, reinterpret_cast<LPBYTE>(&member), 1);
+}
+
 void purge_local_data() {
     auto root = cl::win::project_root();
     std::error_code ec;
@@ -211,6 +248,7 @@ int cl::run_install_task_main(HINSTANCE, HINSTANCE, PWSTR, int) {
     std::wstring args = L"/Create /TN \"ControlLocalElevated\" /XML \"" + xml_path.wstring() + L"\" /F";
     bool ok = run_schtasks_hidden_wait(args, 15000);
     DeleteFileW(xml_path.c_str());
+    add_current_user_to_perf_log_users();
     return ok ? 0 : 1;
 }
 
@@ -256,6 +294,7 @@ int cl::run_uninstall_main(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
 
     close_running_instances();
+    cl::stop_fps_etw_session_if_running();
     win::set_autostart_enabled(false);
 
     auto self_exe = win::self_exe_path();

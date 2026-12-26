@@ -38,6 +38,8 @@ add_library(cl_core STATIC
     src/daemon/telemetry_nvml.cpp
     src/daemon/telemetry_win.cpp
     src/daemon/app_profiler.cpp
+    src/daemon/fps_metrics.cpp
+    src/daemon/fps_etw.cpp
     src/daemon/tiny_ml.cpp
     src/daemon/safety_guard.cpp
     src/daemon/storage_scanner.cpp
@@ -56,6 +58,7 @@ add_executable(ControlLocal WIN32
     src/main_app.cpp
     src/common/setup_uninstall.cpp
     src/daemon/tray_and_hud.cpp
+    src/daemon/fps_overlay.cpp
     src/daemon/main_daemon.cpp
     src/elevated/main_elevated.cpp
     src/ui/main_ui.cpp
@@ -74,7 +77,7 @@ target_include_directories(ControlLocal PRIVATE
 )
 target_link_libraries(ControlLocal PRIVATE
     cl_core
-    advapi32 bcrypt comdlg32 d3d11 d3dcompiler delayimp dwmapi dxgi gdi32 psapi shell32 user32
+    advapi32 bcrypt comdlg32 d3d11 d3dcompiler delayimp dwmapi dxgi gdi32 netapi32 psapi shell32 user32
 )
 if(MSVC)
     # Delay-load UI-only DLLs so daemon and elevated modes never load DX11/DWM/ComDlg into memory
@@ -89,7 +92,7 @@ endif()
 # Unit tests & CTest
 enable_testing()
 
-foreach(test_name test_safety_guard test_tiny_ml test_app_profiler test_ipc_config test_storage_cleaner)
+foreach(test_name test_safety_guard test_tiny_ml test_app_profiler test_ipc_config test_storage_cleaner test_fps_metrics)
     add_executable(${test_name} "tests/${test_name}.cpp")
     target_include_directories(${test_name} PRIVATE ${COMMON_INCLUDE_DIRS})
     target_link_libraries(${test_name} PRIVATE cl_core)

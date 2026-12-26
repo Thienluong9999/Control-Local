@@ -4,12 +4,14 @@
 #include <windows.h>
 #include <psapi.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -23,6 +25,8 @@
 #include "controllers/controller_registry.hpp"
 #include "daemon/ai_bridge.hpp"
 #include "daemon/app_profiler.hpp"
+#include "daemon/fps_etw.hpp"
+#include "daemon/fps_metrics.hpp"
 #include "daemon/safety_guard.hpp"
 #include "daemon/storage_scanner.hpp"
 #include "daemon/telemetry_nvml.hpp"
@@ -50,6 +54,9 @@ struct DaemonApp {
     ControllerRegistry registry;
     std::unique_ptr<AiBridge> ai_bridge;
     StorageScanner storage_scanner;
+    FpsMetricsEngine fps_metrics{GetCurrentProcessId()};
+    GameActivityDetector game_detector;
+    FpsEtwMonitor fps_etw{&fps_metrics};
     ipc::IpcServer ipc_server;
     TrayAndHud tray;
 
@@ -63,6 +70,17 @@ struct DaemonApp {
     bool retrain_in_progress = false;
     std::string last_retrain_status = "idle";
     bool bg_group_paused = false;
+    bool last_game_detected = false;
+    bool fps_osd_visible_now = false;
+    bool fps_osd_preview_now = false;
+    bool fps_osd_suppress_bar = false;
+
+    std::atomic<bool> fps_manual_override_set{false};
+    std::atomic<bool> fps_manual_override_show{false};
+    std::atomic<bool> fps_osd_drag_unlocked{false};
+    std::atomic<int64_t> preview_until_ms{0};
+    std::atomic<bool> etw_op_in_flight{false};
+    std::atomic<int64_t> etw_retry_after_ms{0};
 
     std::atomic<bool> stop_flag{false};
     std::thread worker_thread;
@@ -352,6 +370,36 @@ struct DaemonApp {
             launch_uninstaller(false, false);
         };
         tcb.on_quit = [this]() { tray.request_quit(); };
+        tcb.on_toggle_fps_osd = [this]() { toggle_fps_overlay(std::nullopt); };
+        tcb.on_cycle_osd_layout = [this]() { cycle_osd_layout(); };
+        tcb.on_toggle_osd_drag = [this]() {
+            bool next = !fps_osd_drag_unlocked.load();
+            fps_osd_drag_unlocked.store(next);
+            if (next) {
+                fps_manual_override_set.store(true);
+                fps_manual_override_show.store(true);
+            }
+            push_hud_state_now();
+        };
+        tcb.on_osd_drag_lock_changed = [this](bool unlocked) {
+            fps_osd_drag_unlocked.store(unlocked);
+        };
+        tcb.on_sample_fps = [this](int64_t now_ms) -> FpsTelemetry {
+            FpsTelemetry f = fps_metrics.snapshot(now_ms);
+            f.etw_running = fps_etw.is_running();
+            f.needs_etw_permission = fps_etw.needs_permission();
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                f.game_detected = last_game_detected;
+            }
+            return f;
+        };
+        tcb.on_reset_fps_stats = [this]() {
+            fps_metrics.reset_session();
+            push_hud_state_now();
+        };
+        tcb.on_preview_osd = [this]() { trigger_osd_preview(10); };
+        tcb.on_update_osd_config = [this](const OsdConfig& osd) { apply_osd_config(osd); };
         std::string init_edge;
         int init_x = -1;
         int init_y = -1;
@@ -380,10 +428,12 @@ struct DaemonApp {
         stop_flag.store(true);
         if (worker_thread.joinable()) worker_thread.join();
         ipc_server.stop();
+        fps_etw.stop();
         {
             std::unique_lock<std::mutex> lk(bg_jobs_mtx);
             bg_jobs_cv.wait(lk, [this]() { return active_bg_jobs == 0; });
         }
+        fps_etw.stop();
         if (profiler) profiler->save();
     }
 
@@ -464,11 +514,119 @@ struct DaemonApp {
         return safety->submit(req, registry, mode, fg_pid, fg_exe);
     }
 
-    void push_hud_state_now() {
-        HudState hs;
+    void sanitize_osd_config(OsdConfig& osd) {
+        if (osd.layout != "card" && osd.layout != "strip" && osd.layout != "minimal") osd.layout = "card";
+        if (osd.corner != "top_left" && osd.corner != "top_right" &&
+            osd.corner != "bottom_left" && osd.corner != "bottom_right" && osd.corner != "custom") {
+            osd.corner = "top_left";
+        }
+        if (osd.graph_mode != "frametime" && osd.graph_mode != "fps") osd.graph_mode = "frametime";
+        osd.opacity_pct = std::clamp(osd.opacity_pct, 0, 90);
+    }
+
+    void sync_etw_async(bool want_run) {
+        if (stop_flag.load()) return;
+        int64_t now = win::now_epoch_ms();
+        bool running = fps_etw.is_running();
+        if (want_run == running) return;
+        if (want_run && now < etw_retry_after_ms.load()) return;
+        bool expected = false;
+        if (!etw_op_in_flight.compare_exchange_strong(expected, true)) return;
+
+        spawn_bg_job([this, want_run]() {
+            struct Guard {
+                std::atomic<bool>& flag;
+                ~Guard() { flag.store(false); }
+            } g{etw_op_in_flight};
+            if (want_run) {
+                auto elev_start = [this]() {
+                    return run_elevated("fps-etw-start", nlohmann::json::object()).ok;
+                };
+                auto elev_stop = [this]() {
+                    run_elevated("fps-etw-stop", nlohmann::json::object());
+                };
+                if (!fps_etw.start(elev_start, elev_stop)) {
+                    etw_retry_after_ms.store(win::now_epoch_ms() + 15000);
+                } else {
+                    etw_retry_after_ms.store(0);
+                }
+            } else {
+                fps_etw.stop();
+            }
+        });
+    }
+
+    void compute_osd_flags_locked(int64_t now_ms, bool& vis, bool& prev, bool& suppress) const {
+        prev = (now_ms < preview_until_ms.load());
+        bool man_set = fps_manual_override_set.load();
+        bool man_show = fps_manual_override_show.load();
+        bool auto_show = cfg.rules.osd.enabled && cfg.rules.osd.auto_switch_on_game && last_game_detected;
+        vis = prev ? true : (man_set ? man_show : auto_show);
+        suppress = vis && !prev && cfg.rules.osd.hide_mini_bar_in_game;
+    }
+
+    void apply_osd_config(OsdConfig osd) {
+        sanitize_osd_config(osd);
+        RulesConfig updated;
         {
             std::lock_guard<std::mutex> lk(state_mtx);
+            cfg.rules.osd = osd;
+            updated = cfg.rules;
+        }
+        save_rules_config(cfg.root, updated);
+        if (win::now_epoch_ms() < preview_until_ms.load()) {
+            preview_until_ms.store(win::now_epoch_ms() + 10000);
+        }
+        push_hud_state_now();
+    }
+
+    void toggle_fps_overlay(std::optional<bool> explicit_vis) {
+        bool next_vis = false;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx);
+            bool cur_v = false, cur_p = false, cur_s = false;
+            compute_osd_flags_locked(win::now_epoch_ms(), cur_v, cur_p, cur_s);
+            next_vis = explicit_vis.has_value() ? *explicit_vis : !cur_v;
+        }
+        if (!next_vis) {
+            preview_until_ms.store(0);
+            fps_osd_drag_unlocked.store(false);
+        }
+        fps_manual_override_set.store(true);
+        fps_manual_override_show.store(next_vis);
+        sync_etw_async(next_vis);
+        push_hud_state_now();
+    }
+
+    void cycle_osd_layout() {
+        OsdConfig next;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx);
+            next = cfg.rules.osd;
+        }
+        if (next.layout == "card") next.layout = "strip";
+        else if (next.layout == "strip") next.layout = "minimal";
+        else next.layout = "card";
+        apply_osd_config(next);
+    }
+
+    void trigger_osd_preview(int duration_sec) {
+        int secs = std::clamp(duration_sec, 0, 60);
+        if (secs == 0) preview_until_ms.store(0);
+        else preview_until_ms.store(win::now_epoch_ms() + secs * 1000LL);
+        push_hud_state_now();
+    }
+
+    void push_hud_state_now() {
+        HudState hs;
+        int64_t now = win::now_epoch_ms();
+        {
+            std::lock_guard<std::mutex> lk(state_mtx);
+            compute_osd_flags_locked(now, fps_osd_visible_now, fps_osd_preview_now, fps_osd_suppress_bar);
             hs.telemetry = telemetry;
+            hs.telemetry.fps.etw_running = fps_etw.is_running();
+            hs.telemetry.fps.needs_etw_permission = fps_etw.needs_permission();
+            hs.telemetry.fps.game_detected = last_game_detected;
             hs.mode = active_mode;
             hs.self_shed = self_shed_active;
             hs.bg_paused = bg_group_paused;
@@ -480,6 +638,11 @@ struct DaemonApp {
             hs.ram_dual_channel_limit_gb = cfg.rules.ram_dual_channel_limit_gb;
             hs.autostart_enabled = autostart_enabled;
             hs.elevated_installed = elevated_task_installed;
+            hs.osd = cfg.rules.osd;
+            hs.fps_osd_visible = fps_osd_visible_now;
+            hs.fps_osd_preview = fps_osd_preview_now;
+            hs.fps_osd_drag_unlocked = fps_osd_drag_unlocked.load();
+            hs.suppressed_by_gaming_osd = fps_osd_suppress_bar;
         }
         hs.pending_count = safety ? safety->list_pending().size() : 0;
         hs.hud_visible = tray.is_hud_visible();
@@ -629,6 +792,8 @@ struct DaemonApp {
             RulesConfig rules;
             bool task_ok = false;
             bool auto_ok = false;
+            bool osd_vis = false;
+            bool osd_prev = false;
             {
                 std::lock_guard<std::mutex> lk(state_mtx);
                 snap = telemetry;
@@ -638,6 +803,8 @@ struct DaemonApp {
                 rules = cfg.rules;
                 task_ok = elevated_task_installed;
                 auto_ok = autostart_enabled;
+                bool sup = false;
+                compute_osd_flags_locked(win::now_epoch_ms(), osd_vis, osd_prev, sup);
             }
             if (procs.size() > 80) procs.resize(80);
             auto profiles = profiler->list_all();
@@ -655,6 +822,9 @@ struct DaemonApp {
                 {"audit_recent", audits},
                 {"rules", rules},
                 {"hud_visible", tray.is_hud_visible()},
+                {"fps_osd_visible", osd_vis},
+                {"fps_osd_preview", osd_prev},
+                {"fps_osd_drag_unlocked", fps_osd_drag_unlocked.load()},
                 {"elevated_task_installed", task_ok},
                 {"autostart_enabled", auto_ok}
             };
@@ -802,6 +972,11 @@ struct DaemonApp {
             rules.hud_pos_x = cur.hud_pos_x;
             rules.hud_pos_y = cur.hud_pos_y;
             rules.onboarding_done = cur.onboarding_done;
+            if (!payload.contains("osd")) {
+                rules.osd = cur.osd;
+            } else {
+                sanitize_osd_config(rules.osd);
+            }
             save_rules_config(cfg.root, rules);
             {
                 std::lock_guard<std::mutex> lk(state_mtx);
@@ -1002,6 +1177,59 @@ struct DaemonApp {
             });
         }
 
+        if (cmd == "toggle_fps_overlay") {
+            std::optional<bool> explicit_vis;
+            if (payload.contains("visible") && payload["visible"].is_boolean()) {
+                explicit_vis = payload["visible"].get<bool>();
+            }
+            toggle_fps_overlay(explicit_vis);
+            bool vis = false, prev = false, sup = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                compute_osd_flags_locked(win::now_epoch_ms(), vis, prev, sup);
+            }
+            return ok_resp({{"fps_osd_visible", vis}});
+        }
+
+        if (cmd == "update_osd_config") {
+            OsdConfig osd;
+            if (payload.is_object()) {
+                try { osd = payload.get<OsdConfig>(); } catch (...) {}
+            }
+            apply_osd_config(osd);
+            RulesConfig cur_rules;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                cur_rules = cfg.rules;
+            }
+            return ok_resp({{"rules", cur_rules}, {"osd", cur_rules.osd}});
+        }
+
+        if (cmd == "preview_osd") {
+            int dur = json_param(payload, "duration_sec", 10);
+            trigger_osd_preview(dur);
+            return ok_resp({{"preview_active", dur > 0}, {"duration_sec", std::clamp(dur, 0, 60)}});
+        }
+
+        if (cmd == "reset_fps_stats") {
+            fps_metrics.reset_session();
+            push_hud_state_now();
+            return ok_resp({{"ok", true}});
+        }
+
+        if (cmd == "toggle_fps_drag_unlock") {
+            bool next = payload.contains("unlocked") && payload["unlocked"].is_boolean()
+                            ? payload["unlocked"].get<bool>()
+                            : !fps_osd_drag_unlocked.load();
+            fps_osd_drag_unlocked.store(next);
+            if (next) {
+                fps_manual_override_set.store(true);
+                fps_manual_override_show.store(true);
+            }
+            push_hud_state_now();
+            return ok_resp({{"fps_osd_drag_unlocked", next}});
+        }
+
         return err_resp("Unknown IPC command: " + cmd);
     }
 
@@ -1065,6 +1293,59 @@ struct DaemonApp {
             if (!snap.fg_exe_path.empty()) {
                 snap.fg_app_class = fg_app_class_from_string(profiler->get_category(snap.fg_exe_path));
             }
+
+            // Feed foreground metadata & ETW stats into GameActivityDetector for zero-overhead auto-morph
+            fps_metrics.set_foreground_hint(snap.fg_pid, snap.fg_name);
+            FpsTelemetry fps_snap = fps_metrics.snapshot(now);
+            double fg_vram_mb = 0.0;
+            int fg_gpu_pref = 0;
+            if (snap.fg_pid != 0) {
+                if (auto vit = pid_vram.find(snap.fg_pid); vit != pid_vram.end()) {
+                    fg_vram_mb = vit->second;
+                }
+                for (const auto& p : cached_procs) {
+                    if (p.pid == snap.fg_pid) {
+                        if (fg_vram_mb <= 0.0) fg_vram_mb = p.vram_mb;
+                        fg_gpu_pref = p.gpu_pref;
+                        break;
+                    }
+                }
+            }
+            GameDetectInput gdi;
+            gdi.now_ms = now;
+            gdi.mode = mode;
+            gdi.fg_pid = snap.fg_pid;
+            gdi.fg_name = snap.fg_name;
+            gdi.fg_category = snap.fg_exe_path.empty() ? "unknown" : profiler->get_category(snap.fg_exe_path);
+            gdi.is_fullscreen = snap.is_fullscreen;
+            gdi.is_exclusive_fullscreen = snap.is_exclusive_fullscreen;
+            gdi.nvml_available = snap.nvml_available;
+            gdi.rtx_gpu_util_pct = snap.rtx_gpu_util_pct;
+            gdi.fg_vram_mb = fg_vram_mb;
+            gdi.fg_gpu_pref = fg_gpu_pref;
+            gdi.etw_fg_active = (fps_snap.active && fps_snap.target_pid == snap.fg_pid && fps_snap.fps >= 10.0);
+            bool in_game = game_detector.update(gdi);
+
+            bool osd_vis = false;
+            bool osd_prev = false;
+            bool osd_sup = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                if (in_game != last_game_detected) {
+                    last_game_detected = in_game;
+                    fps_manual_override_set.store(false);
+                }
+                compute_osd_flags_locked(now, osd_vis, osd_prev, osd_sup);
+                fps_osd_visible_now = osd_vis;
+                fps_osd_preview_now = osd_prev;
+                fps_osd_suppress_bar = osd_sup;
+            }
+            bool want_etw = (osd_vis && !osd_prev) || (in_game && rules.osd.enabled);
+            sync_etw_async(want_etw);
+            fps_snap.etw_running = fps_etw.is_running();
+            fps_snap.needs_etw_permission = fps_etw.needs_permission();
+            fps_snap.game_detected = in_game;
+            snap.fps = std::move(fps_snap);
 
             int proc_interval = self_shed_active ? rules.poll_interval_shed_ms : (ui_active ? 2000 : 5000);
             if (last_proc_poll_ms == 0 || (now - last_proc_poll_ms) >= proc_interval) {
@@ -1255,6 +1536,11 @@ struct DaemonApp {
             hs.ram_dual_channel_limit_gb = rules.ram_dual_channel_limit_gb;
             hs.autostart_enabled = cur_auto_ok;
             hs.elevated_installed = cur_task_ok;
+            hs.osd = rules.osd;
+            hs.fps_osd_visible = osd_vis;
+            hs.fps_osd_preview = osd_prev;
+            hs.fps_osd_drag_unlocked = fps_osd_drag_unlocked.load();
+            hs.suppressed_by_gaming_osd = osd_sup;
             tray.update_state(hs);
 
             if (!did_initial_trim && (now - startup_ms) >= 3000) {

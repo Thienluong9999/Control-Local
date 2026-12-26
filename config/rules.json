@@ -21,5 +21,32 @@
   "poll_interval_normal_ms": 1000,
   "poll_interval_shed_ms": 5000,
   "hud_auto_hide_fullscreen": true,
-  "onboarding_done": false
+  "onboarding_done": false,
+  "osd": {
+    "enabled": true,
+    "auto_switch_on_game": true,
+    "hide_mini_bar_in_game": true,
+    "layout": "card",
+    "corner": "top_left",
+    "custom_x": -1,
+    "custom_y": -1,
+    "opacity_pct": 72,
+    "graph_mode": "frametime",
+    "metrics": {
+      "show_fps": true,
+      "show_frametime": true,
+      "show_avg_fps": true,
+      "show_low_1pct": true,
+      "show_graph": true,
+      "show_api_and_app": true,
+      "show_gpu_util": false,
+      "show_gpu_temp": false,
+      "show_gpu_vram": false,
+      "show_gpu_power_clock": false,
+      "show_cpu_util": false,
+      "show_cpu_temp": false,
+      "show_cpu_clock": false,
+      "show_ram": false
+    }
+  }
 }

@@ -76,6 +76,62 @@ void render_panel_monitor(UiState& state, const UiSnapshotData& snap) {
     if (half_w < 200.0f * sc) half_w = 200.0f * sc;
     const float plot_h = 92.0f * sc;
 
+    // Compact Gaming / Rendering FPS Strip (visible only while FPS stream or ETW session is active)
+    if (t.fps.active || t.fps.etw_running) {
+        ImGui::BeginChild("CardFpsStrip", ImVec2(0.0f, 92.0f * sc), ImGuiChildFlags_Borders);
+        const auto& f = t.fps;
+        ImVec4 fc = f.fps >= 60.0 ? colors::Green : (f.fps >= 30.0 ? colors::Yellow : colors::Red);
+        if (f.active) {
+            ImGui::PushStyleColor(ImGuiCol_Text, fc);
+            ImGui::Text("%.0f FPS", f.fps);
+            ImGui::PopStyleColor();
+            ImGui::SameLine();
+            ImGui::TextDisabled("|");
+            ImGui::SameLine();
+            ImGui::Text("%.1f ms", f.frametime_ms);
+            ImGui::SameLine();
+            ImGui::TextDisabled("|  AVG %.0f  |  1%% Low %.0f", f.avg_fps, f.low_1pct_fps);
+            if (!f.api_tag.empty()) {
+                ImGui::SameLine();
+                draw_badge(("[" + f.api_tag + "]").c_str(), colors::Cyan);
+            }
+            if (!f.target_name.empty()) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("· %s", f.target_name.c_str());
+            }
+        } else {
+            draw_badge("Gaming / Rendering FPS: Đang chờ khung hình...", colors::TextMuted);
+        }
+
+        float btn_group_w = 196.0f * sc;
+        float right_x = ImGui::GetWindowWidth() - btn_group_w - 14.0f * sc;
+        if (right_x > ImGui::GetCursorPosX() + 10.0f * sc) ImGui::SameLine(right_x);
+        else ImGui::SameLine();
+        if (ImGui::SmallButton("Reset Avg")) {
+            state.enqueue("reset_fps_stats", nlohmann::json::object(), "reset_fps_stats");
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton(snap.fps_osd_visible ? "Ẩn OSD" : "Bật OSD")) {
+            state.enqueue("toggle_fps_overlay", {{"visible", !snap.fps_osd_visible}}, "toggle_fps_overlay");
+        }
+
+        if (f.graph_frametimes_ms.size() >= 2) {
+            float max_ft = 33.3f;
+            for (float v : f.graph_frametimes_ms) {
+                if (v > max_ft) max_ft = v;
+            }
+            max_ft = (std::min)(100.0f, (std::max)(25.0f, max_ft * 1.1f));
+            draw_plot_with_ref_line("##FpsFtPlot", f.graph_frametimes_ms.data(),
+                                    static_cast<int>(f.graph_frametimes_ms.size()),
+                                    0.0f, max_ft, colors::Cyan, 16.7f, colors::Yellow, "16.7ms",
+                                    ImVec2(ImGui::GetContentRegionAvail().x, 42.0f * sc));
+        } else {
+            ImGui::TextDisabled("Đồ thị Frametime (ms) sẽ hiển thị khi có khung hình 3D...");
+        }
+        ImGui::EndChild();
+        ImGui::Spacing();
+    }
+
     // Row 1: CPU & RAM
     ImGui::BeginChild("CardCpu", ImVec2(half_w, 152.0f * sc), ImGuiChildFlags_Borders);
     ImGui::Text("CPU: %.1f%%  |  %.2f GHz", t.cpu_pct, t.cpu_mhz / 1000.0);

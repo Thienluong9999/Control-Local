@@ -7,6 +7,7 @@
 #include <string>
 
 #include "common/types.hpp"
+#include "daemon/fps_overlay.hpp"
 
 namespace cl {
 
@@ -35,6 +36,11 @@ struct HudState {
     double ram_dual_channel_limit_gb = 0.0;
     bool autostart_enabled = false;
     bool elevated_installed = false;
+    bool suppressed_by_gaming_osd = false;
+    OsdConfig osd;
+    bool fps_osd_visible = false;
+    bool fps_osd_preview = false;
+    bool fps_osd_drag_unlocked = false;
 };
 
 struct TrayCallbacks {
@@ -52,6 +58,14 @@ struct TrayCallbacks {
     std::function<void(bool apply_changes, bool enable_autostart, bool install_admin, bool mark_done)> on_permissions_applied;
     std::function<void()> on_uninstall;
     std::function<void()> on_quit;
+    std::function<void()> on_toggle_fps_osd;
+    std::function<void()> on_cycle_osd_layout;
+    std::function<void()> on_toggle_osd_drag;
+    std::function<void(bool unlocked)> on_osd_drag_lock_changed;
+    std::function<void()> on_reset_fps_stats;
+    std::function<void()> on_preview_osd;
+    std::function<void(const OsdConfig&)> on_update_osd_config;
+    std::function<FpsTelemetry(int64_t now_ms)> on_sample_fps;
 };
 
 class TrayAndHud {
@@ -100,6 +114,8 @@ private:
         int rtx_vram_total_mb = -1;
         int rtx_power_w = -1;
         bool trim_flashing = false;
+        bool fps_active = false;
+        int fps_int = -1;
         HudDockEdge edge = HudDockEdge::Top;
 
         bool operator==(const HudPaintKey&) const = default;
@@ -125,11 +141,13 @@ private:
     void apply_dock_geometry(HudDockEdge edge, int preferred_x, int preferred_y, bool notify);
     void snap_hud_to_edge();
     void apply_hud_visibility();
+    void apply_fps_overlay_state();
     int scale_px(int px) const;
 
     void* hinstance_ = nullptr;
     void* tray_hwnd_ = nullptr;
     void* hud_hwnd_ = nullptr;
+    FpsOverlay fps_overlay_;
     void* current_icon_ = nullptr;
     void* hud_font_ = nullptr;
     void* hud_small_font_ = nullptr;

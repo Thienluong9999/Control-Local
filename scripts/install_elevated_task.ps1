@@ -27,4 +27,12 @@ $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" 
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
 
 Register-ScheduledTask -TaskName $TaskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+
+# Add current user to Performance Log Users (S-1-5-32-559) best-effort for user-mode ETW FPS monitoring
+try {
+    $perfSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-559")
+    $perfGroup = $perfSid.Translate([System.Security.Principal.NTAccount]).Value.Split('\')[-1]
+    Add-LocalGroupMember -Group $perfGroup -Member "$env:USERDOMAIN\$env:USERNAME" -ErrorAction SilentlyContinue
+} catch {}
+
 Write-Host "Installed Scheduled Task '$TaskName' -> $ExePath --elevated --from-task (Highest Privileges, 0 UAC on future runs)."

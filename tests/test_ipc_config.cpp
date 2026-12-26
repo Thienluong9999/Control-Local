@@ -118,6 +118,72 @@ int main() {
     CL_CHECK(rc_def.hud_pos_x == -1);
     CL_CHECK(rc_def.hud_pos_y == -1);
     CL_CHECK(rc_def.onboarding_done == false);
+    CL_CHECK(rc_def.osd == cl::OsdConfig{});
+    CL_CHECK(rc_def.osd.enabled == true);
+    CL_CHECK(rc_def.osd.layout == "card");
+    CL_CHECK(rc_def.osd.opacity_pct == 72);
+    CL_CHECK(rc_def.osd.metrics.show_fps == true);
+    CL_CHECK(rc_def.osd.metrics.show_gpu_util == false);
+
+    // 2d2. Round-trip FpsTelemetry, OsdConfig, and OsdMetricsConfig
+    cl::OsdConfig osd;
+    osd.enabled = true;
+    osd.auto_switch_on_game = false;
+    osd.hide_mini_bar_in_game = false;
+    osd.layout = "strip";
+    osd.corner = "custom";
+    osd.custom_x = 42;
+    osd.custom_y = 84;
+    osd.opacity_pct = 45;
+    osd.graph_mode = "fps";
+    osd.metrics.show_fps = true;
+    osd.metrics.show_frametime = false;
+    osd.metrics.show_gpu_util = true;
+    osd.metrics.show_gpu_temp = true;
+    osd.metrics.show_gpu_vram = true;
+    osd.metrics.show_gpu_power_clock = true;
+    osd.metrics.show_cpu_util = true;
+    osd.metrics.show_cpu_temp = true;
+    osd.metrics.show_cpu_clock = true;
+    osd.metrics.show_ram = true;
+
+    cl::RulesConfig rc_osd = base_rules;
+    rc_osd.osd = osd;
+    nlohmann::json rc_osd_j = rc_osd;
+    auto rc_osd_rt = rc_osd_j.get<cl::RulesConfig>();
+    CL_CHECK(rc_osd_rt.osd == osd);
+
+    cl::TelemetrySnapshot ts_fps;
+    ts_fps.fps.active = true;
+    ts_fps.fps.etw_running = true;
+    ts_fps.fps.needs_etw_permission = false;
+    ts_fps.fps.game_detected = true;
+    ts_fps.fps.target_pid = 4242;
+    ts_fps.fps.target_name = "TestGame.exe";
+    ts_fps.fps.api_tag = "DXGI";
+    ts_fps.fps.fps = 143.7;
+    ts_fps.fps.frametime_ms = 6.95;
+    ts_fps.fps.raw_frametime_ms = 7.1;
+    ts_fps.fps.avg_fps = 138.2;
+    ts_fps.fps.low_1pct_fps = 112.4;
+    ts_fps.fps.graph_frametimes_ms = {6.8f, 7.1f, 16.9f};
+    ts_fps.fps.graph_fps = {147.0f, 140.8f, 59.1f};
+    nlohmann::json ts_fps_j = ts_fps;
+    auto ts_fps_rt = ts_fps_j.get<cl::TelemetrySnapshot>();
+    CL_CHECK(ts_fps_rt.fps.active == true);
+    CL_CHECK(ts_fps_rt.fps.etw_running == true);
+    CL_CHECK(ts_fps_rt.fps.game_detected == true);
+    CL_CHECK(ts_fps_rt.fps.target_pid == 4242);
+    CL_CHECK(ts_fps_rt.fps.target_name == "TestGame.exe");
+    CL_CHECK(ts_fps_rt.fps.api_tag == "DXGI");
+    CL_CHECK(ts_fps_rt.fps.fps == 143.7);
+    CL_CHECK(ts_fps_rt.fps.frametime_ms == 6.95);
+    CL_CHECK(ts_fps_rt.fps.raw_frametime_ms == 7.1);
+    CL_CHECK(ts_fps_rt.fps.avg_fps == 138.2);
+    CL_CHECK(ts_fps_rt.fps.low_1pct_fps == 112.4);
+    CL_CHECK(ts_fps_rt.fps.graph_frametimes_ms.size() == 3);
+    CL_CHECK(ts_fps_rt.fps.graph_fps.size() == 3);
+    CL_CHECK(ts_fps_rt.fps.graph_frametimes_ms[2] == 16.9f);
 
     // 2e. Live WinTelemetry smoke test (lazy iGPU off & on) + GPU prefs single-read + autostart helper
     cl::WinTelemetry wt;

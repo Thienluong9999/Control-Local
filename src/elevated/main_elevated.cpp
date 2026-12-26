@@ -24,6 +24,7 @@
 #include "common/storage_match.hpp"
 #include "common/types.hpp"
 #include "common/win_utils.hpp"
+#include "daemon/fps_etw.hpp"
 
 namespace {
 
@@ -609,6 +610,13 @@ int handle_from_task(const std::filesystem::path& root) {
         } else if (cmd == "storage-deep-scan") {
             auto scan_out_path = root / "data" / "elevated_scan_out.json";
             std::tie(ok, msg) = do_storage_deep_scan(req, scan_out_path);
+        } else if (cmd == "fps-etw-start") {
+            unsigned long etw_err = 0;
+            ok = cl::start_fps_etw_session_kernel(true, &etw_err);
+            msg = ok ? "FPS ETW session started" : ("FPS ETW start failed err=" + std::to_string(etw_err));
+        } else if (cmd == "fps-etw-stop") {
+            ok = cl::stop_fps_etw_session_if_running();
+            msg = ok ? "FPS ETW session stopped" : "FPS ETW stop failed";
         } else {
             msg = "Disallowed elevated command: " + cmd;
         }

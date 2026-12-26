@@ -11,8 +11,10 @@ void render_settings_subtab(UiState& state, const UiSnapshotData& snap) {
     static RulesConfig draft;
     static bool draft_initialized = false;
     static uint64_t last_sync_version = 0;
+    static bool osd_slider_active = false;
 
-    if ((!draft_initialized && snap.connected) || (snap.rules_sync_version != last_sync_version)) {
+    if ((!draft_initialized && snap.connected) ||
+        (!osd_slider_active && snap.rules_sync_version != last_sync_version)) {
         draft = snap.rules;
         draft_initialized = true;
         last_sync_version = snap.rules_sync_version;
@@ -94,6 +96,197 @@ void render_settings_subtab(UiState& state, const UiSnapshotData& snap) {
 
     // 4. Mini Hardware Bar fullscreen auto-hide
     ImGui::Checkbox("4. Tự ẩn Mini Hardware Bar khi Fullscreen", &draft.hud_auto_hide_fullscreen);
+    ImGui::EndChild();
+
+    ImGui::Spacing();
+
+    // Gaming OSD & FPS Card (MSI Afterburner-style customizable overlay)
+    ImGui::BeginChild("GamingOsdCard", ImVec2(0.0f, 0.0f),
+                      ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+    ImGui::PushStyleColor(ImGuiCol_Text, colors::Cyan);
+    ImGui::TextUnformatted("Gaming OSD & FPS (Tùy biến kiểu MSI Afterburner)");
+    ImGui::PopStyleColor();
+    ImGui::SameLine();
+    ImGui::TextDisabled("(Ctrl+Alt+F bật/tắt · Ctrl+Alt+G đổi kiểu · Ctrl+Alt+Shift+F kéo)");
+    ImGui::Separator();
+
+    bool osd_changed = false;
+    static int64_t last_osd_drag_send_ms = 0;
+
+    const float sc = (std::max)(1.0f, ImGui::GetFontSize() / 16.5f);
+
+    // Row 1: Core switches + quick actions + 1-click ETW permission badge
+    if (ImGui::Checkbox("Bật OSD", &draft.osd.enabled)) osd_changed = true;
+    ImGui::SameLine(0.0f, 14.0f * sc);
+    if (ImGui::Checkbox("Tự chuyển Game <-> Mini Bar", &draft.osd.auto_switch_on_game)) osd_changed = true;
+    ImGui::SameLine(0.0f, 16.0f * sc);
+    ImGui::PushStyleColor(ImGuiCol_Button,
+                          snap.fps_osd_preview ? ImVec4(0.58f, 0.34f, 0.10f, 1.0f) : ImVec4(0.16f, 0.38f, 0.62f, 1.0f));
+    if (ImGui::SmallButton(snap.fps_osd_preview ? "Tắt xem trước" : "Xem trước 10s")) {
+        state.enqueue("preview_osd", {{"duration_sec", snap.fps_osd_preview ? 0 : 10}}, "preview_osd");
+    }
+    ImGui::PopStyleColor();
+    ImGui::SameLine();
+    if (ImGui::SmallButton(snap.fps_osd_drag_unlocked ? "Khóa kéo" : "Mở khóa kéo")) {
+        state.enqueue("toggle_fps_drag_unlock", {{"unlocked", !snap.fps_osd_drag_unlocked}}, "toggle_fps_drag_unlock");
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Reset Avg")) {
+        state.enqueue("reset_fps_stats", nlohmann::json::object(), "reset_fps_stats");
+    }
+    if (!snap.elevated_task_installed) {
+        ImGui::SameLine(0.0f, 12.0f * sc);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.44f, 0.10f, 1.0f));
+        if (ImGui::SmallButton("Cấp quyền ETW 1 lần")) {
+            state.enqueue("install_elevated_task", nlohmann::json::object(), "install_elevated_task");
+        }
+        ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", "Cấp quyền 1 lần (Performance Log Users + Task) để đọc FPS qua Windows ETW — an toàn Anti-Cheat, 0 hook/inject");
+        }
+    }
+
+    ImGui::Spacing();
+
+    // Row 2: 3 presets + layout + corner + opacity + graph mode
+    if (ImGui::SmallButton("Mặc định Chỉ FPS")) {
+        draft.osd.layout = "card";
+        draft.osd.opacity_pct = 72;
+        draft.osd.metrics = OsdMetricsConfig{};
+        osd_changed = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Đầy đủ kiểu MSI")) {
+        draft.osd.layout = "card";
+        draft.osd.opacity_pct = 78;
+        auto& m = draft.osd.metrics;
+        m.show_fps = true;
+        m.show_frametime = true;
+        m.show_avg_fps = true;
+        m.show_low_1pct = true;
+        m.show_graph = true;
+        m.show_api_and_app = true;
+        m.show_gpu_util = true;
+        m.show_gpu_temp = true;
+        m.show_gpu_vram = true;
+        m.show_gpu_power_clock = true;
+        m.show_cpu_util = true;
+        m.show_cpu_temp = true;
+        m.show_cpu_clock = true;
+        m.show_ram = true;
+        osd_changed = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Tối giản")) {
+        draft.osd.layout = "minimal";
+        draft.osd.opacity_pct = 0;
+        auto& m = draft.osd.metrics;
+        m.show_fps = true;
+        m.show_frametime = true;
+        m.show_avg_fps = false;
+        m.show_low_1pct = false;
+        m.show_graph = false;
+        m.show_api_and_app = false;
+        m.show_gpu_util = false;
+        m.show_gpu_temp = false;
+        m.show_gpu_vram = false;
+        m.show_gpu_power_clock = false;
+        m.show_cpu_util = false;
+        m.show_cpu_temp = false;
+        m.show_cpu_clock = false;
+        m.show_ram = false;
+        osd_changed = true;
+    }
+
+    ImGui::Spacing();
+
+    const char* layout_labels[] = {"Thẻ kính tối", "Thanh siêu mảnh", "Trong suốt 0%"};
+    const char* layout_keys[] = {"card", "strip", "minimal"};
+    int lay_idx = (draft.osd.layout == "strip") ? 1 : (draft.osd.layout == "minimal" ? 2 : 0);
+    ImGui::SetNextItemWidth(148.0f * sc);
+    if (ImGui::Combo("Kiểu", &lay_idx, layout_labels, 3)) {
+        draft.osd.layout = layout_keys[lay_idx];
+        osd_changed = true;
+    }
+
+    ImGui::SameLine(0.0f, 14.0f * sc);
+    const char* corner_labels[] = {"Trên - Trái", "Trên - Phải", "Dưới - Trái", "Dưới - Phải", "Tùy chỉnh"};
+    const char* corner_keys[] = {"top_left", "top_right", "bottom_left", "bottom_right", "custom"};
+    int cor_idx = 0;
+    for (int i = 0; i < 5; ++i) {
+        if (draft.osd.corner == corner_keys[i]) { cor_idx = i; break; }
+    }
+    ImGui::SetNextItemWidth(128.0f * sc);
+    if (ImGui::Combo("Vị trí", &cor_idx, corner_labels, 5)) {
+        draft.osd.corner = corner_keys[cor_idx];
+        osd_changed = true;
+    }
+
+    ImGui::SameLine(0.0f, 14.0f * sc);
+    const char* graph_labels[] = {"Frametime (ms)", "FPS"};
+    int gr_idx = (draft.osd.graph_mode == "fps") ? 1 : 0;
+    ImGui::SetNextItemWidth(134.0f * sc);
+    if (ImGui::Combo("Biểu đồ", &gr_idx, graph_labels, 2)) {
+        draft.osd.graph_mode = (gr_idx == 1) ? "fps" : "frametime";
+        osd_changed = true;
+    }
+
+    ImGui::SetNextItemWidth(220.0f * sc);
+    int op = std::clamp(draft.osd.opacity_pct, 0, 90);
+    if (ImGui::SliderInt("Độ mờ nền (%)", &op, 0, 90, "%d%%")) {
+        draft.osd.opacity_pct = op;
+        int64_t now_ms = ui_now_ms();
+        if (now_ms - last_osd_drag_send_ms >= 150) {
+            last_osd_drag_send_ms = now_ms;
+            state.enqueue("update_osd_config", draft.osd, "update_osd_config");
+        }
+    }
+    osd_slider_active = ImGui::IsItemActive();
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+        osd_changed = true;
+    }
+
+    ImGui::Spacing();
+
+    // Row 3: 4-column metric checklist (FPS, GPU, CPU, System)
+    if (ImGui::BeginTable("OsdMetricsGrid", 4, ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchSame)) {
+        ImGui::TableSetupColumn("FPS");
+        ImGui::TableSetupColumn("GPU");
+        ImGui::TableSetupColumn("CPU");
+        ImGui::TableSetupColumn("Hệ thống");
+        ImGui::TableHeadersRow();
+        ImGui::TableNextRow();
+
+        auto& m = draft.osd.metrics;
+        ImGui::TableSetColumnIndex(0);
+        if (ImGui::Checkbox("FPS hiện tại", &m.show_fps)) osd_changed = true;
+        if (ImGui::Checkbox("Frametime (ms)", &m.show_frametime)) osd_changed = true;
+        if (ImGui::Checkbox("Average FPS", &m.show_avg_fps)) osd_changed = true;
+        if (ImGui::Checkbox("1% Low FPS", &m.show_low_1pct)) osd_changed = true;
+        if (ImGui::Checkbox("Biểu đồ mini", &m.show_graph)) osd_changed = true;
+        if (ImGui::Checkbox("Nhãn API & Game", &m.show_api_and_app)) osd_changed = true;
+
+        ImGui::TableSetColumnIndex(1);
+        if (ImGui::Checkbox("GPU Usage (%)", &m.show_gpu_util)) osd_changed = true;
+        if (ImGui::Checkbox("GPU Nhiệt độ (°C)", &m.show_gpu_temp)) osd_changed = true;
+        if (ImGui::Checkbox("GPU VRAM (GB)", &m.show_gpu_vram)) osd_changed = true;
+        if (ImGui::Checkbox("Công suất & Xung", &m.show_gpu_power_clock)) osd_changed = true;
+
+        ImGui::TableSetColumnIndex(2);
+        if (ImGui::Checkbox("CPU Usage (%)", &m.show_cpu_util)) osd_changed = true;
+        if (ImGui::Checkbox("CPU Nhiệt độ (°C)", &m.show_cpu_temp)) osd_changed = true;
+        if (ImGui::Checkbox("Xung Turbo (GHz)", &m.show_cpu_clock)) osd_changed = true;
+
+        ImGui::TableSetColumnIndex(3);
+        if (ImGui::Checkbox("RAM (GB / %)", &m.show_ram)) osd_changed = true;
+        if (ImGui::Checkbox("Ẩn Mini Bar khi chơi game", &draft.osd.hide_mini_bar_in_game)) osd_changed = true;
+
+        ImGui::EndTable();
+    }
+
+    if (osd_changed) {
+        state.enqueue("update_osd_config", draft.osd, "update_osd_config");
+    }
     ImGui::EndChild();
 
     ImGui::Spacing();

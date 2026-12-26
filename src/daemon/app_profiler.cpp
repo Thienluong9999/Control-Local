@@ -34,7 +34,14 @@ std::string heuristic_category(const std::string& exe_path) {
         return "creative_gpu";
     }
     if (base.find("-win64-shipping.exe") != std::string::npos || base == "hd-player.exe" ||
-        canon.find("\\steamapps\\common\\") != std::string::npos) {
+        base == "unrealeditor.exe" ||
+        canon.find("\\steamapps\\common\\") != std::string::npos ||
+        canon.find("\\epic games\\") != std::string::npos ||
+        canon.find("\\riot games\\") != std::string::npos ||
+        canon.find("\\ubisoft\\") != std::string::npos ||
+        canon.find("\\ea games\\") != std::string::npos ||
+        canon.find("\\xboxgames\\") != std::string::npos ||
+        canon.find("\\gog games\\") != std::string::npos) {
         return "game";
     }
     return "unknown";

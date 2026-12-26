@@ -23,10 +23,11 @@ flowchart TB
         SCAN["StorageScanner\nParallel FindFirstFileExW + 3-Stage CNG SHA-256"]
         AI["AiBridge (Manual / Wake Only)\nGBNF Grammar + Kill-on-Close Job Object"]
         HUD["System Tray + Mini Hardware Bar (Ctrl+Alt+H)\nCached HFONTs + dirty-checked redraw"]
+        FPS["FpsEtwMonitor + FpsMetricsEngine\nGameActivityDetector + FpsOverlay (0 MiB VRAM)"]
     end
 
     subgraph ELEV["ControlLocal.exe --elevated --from-task (Scheduled Task, On-Demand, Zero Persistent RAM)"]
-        ALLOW["Strictly Allowlisted Commands:\n1. purge-standby\n2. service start|stop (allowlisted only)\n3. storage-deep-scan (READ-ONLY NTFS MFT / FindFirstFileExW)"]
+        ALLOW["Strictly Allowlisted Commands:\n1. purge-standby\n2. service start|stop (allowlisted only)\n3. storage-deep-scan (READ-ONLY NTFS MFT / FindFirstFileExW)\n4. fps-etw-start / fps-etw-stop (ETW session control)"]
     end
 
     DASH <-->|"4-byte LE framed JSON (keep-alive)"| IPC
@@ -103,6 +104,13 @@ flowchart TB
 | `install_elevated_task` | Triggers the 1-time UAC registration for the `ControlLocalElevated` Scheduled Task (`ControlLocal.exe --install-task`) |
 | `open_permissions_dialog` | Re-opens the First-Run Setup & Permissions Dialog |
 | `uninstall_app` | Launches `ControlLocal.exe --uninstall` (optional `purge_data`) to cleanly remove processes, autostart, GPU pref, and optional task/data |
+| `toggle_fps_overlay` | Manually toggles the Gaming OSD on/off (manual override cleared on the next game-state transition) |
+| `update_osd_config` | Persists `RulesConfig::osd` (`OsdConfig` / `OsdMetricsConfig`) to `config/rules.local.json` and updates the live OSD immediately |
+| `preview_osd` | Enables 10-second live preview mode using synthetic FPS samples alongside real CPU/GPU/RAM telemetry |
+| `reset_fps_stats` | Resets session Average FPS and 1% Low FPS counters in `FpsMetricsEngine` |
+| `toggle_fps_drag_unlock` | Toggles drag-unlock mode on `FpsOverlay` to reposition the OSD and save `custom_x`/`custom_y` |
+
+`get_snapshot` also exposes `fps_osd_visible`, `fps_osd_preview`, and `fps_osd_drag_unlocked`, alongside `TelemetrySnapshot::fps` (`FpsTelemetry`).
 
 ---
 
@@ -201,3 +209,40 @@ All actions route through `ControllerRegistry` (`src/controllers/controller_regi
   - **Filename Search:** Opens volume `\\.\<Drive>:` with `GENERIC_READ` and enumerates NTFS MFT via `FSCTL_ENUM_USN_DATA` (with fallback to elevated `FindFirstFileExW` on non-NTFS volumes). Calls `GetFileAttributesExW` only on the top `<= 200` matched paths.
   - **Size / Junk / Large Scan:** Uses elevated parallel `FindFirstFileExW` because `WIN32_FIND_DATAW` returns size and timestamp in one batched syscall.
   - Writes compact JSON (`< 128 KB`) matching the request `nonce` and exits immediately.
+
+---
+
+## 8. Gaming OSD & Anti-Cheat-Safe ETW FPS Subsystem (v1.5.0)
+
+The v1.5.0 Gaming OSD runs entirely inside `ControlLocal.exe --daemon` with zero DirectX/Vulkan hooking, zero DLL injection, zero `d3d11.dll` dependency, and **0 MiB dGPU VRAM**.
+
+### Components
+- **`FpsMetricsEngine` (`src/daemon/fps_metrics.hpp/.cpp`):** Pure C++20 engine with zero heap allocations on `on_present()`:
+  - Source priority deduplication per PID (`DXGI > D3D9 > DxgKrnl` within a 2 s window).
+  - Filters invalid frame deltas `< 0.1 ms` and pause/alt-tab gaps `> 2000 ms`, ignoring self and shell processes.
+  - Computes QPC-based rolling `500 ms` instant FPS, `150 ms` EMA-smoothed display frametime, session `avg_fps`, and `std::nth_element` `1% Low FPS` over up to `2000` frames.
+  - Builds `96` peak-preserving `50 ms` graph buckets (`graph_frametimes_ms` / `graph_fps`) so micro-stutter spikes are not averaged out.
+  - Automatically clears active state after `3 s` with no presents.
+- **`GameActivityDetector` (`src/daemon/fps_metrics.hpp/.cpp`):** Pure C++20 state machine with hysteresis:
+  - Hard exclude list prevents browsers, IDEs, chat, and media players from triggering Gaming OSD even in fullscreen.
+  - Multi-signal detection: `OperatingMode::Gaming` (instant enter), `category == "game" | "creative_gpu"`, dGPU VRAM `>= 120 MB` with fullscreen or GPU util `>= 20%`, `gpu_pref == 2` with fullscreen, iGPU fullscreen, or active ETW presents.
+  - Hysteresis: `1500 ms` sustained true to enter game state, `4000 ms` sustained false to exit back to the desktop Mini Hardware Bar.
+- **`FpsEtwMonitor` (`src/daemon/fps_etw.hpp/.cpp`):** Real-time ETW consumer (`ControlLocalFpsEtw`, `ClientContext = 1` QPC, `64 KB` buffers):
+  - Applies kernel-side `EVENT_FILTER_TYPE_EVENT_ID` filtering via `EnableTraceEx2` on `Microsoft-Windows-DXGI` (Event IDs `{42, 55}`, skipping `DXGI_PRESENT_TEST` flag `0x1`), `Microsoft-Windows-D3D9` (`{1}`), and `Microsoft-Windows-DxgKrnl` (`{184}`).
+  - Zero TDH parsing and zero heap allocations in the hot-path callback.
+  - Stopped completely when idle at the desktop (`~0.03%` daemon CPU).
+  - Permission model: `--install-task` and `scripts/install_elevated_task.ps1` add the current user SID to the local `Performance Log Users` group (`S-1-5-32-559`) best-effort via `LookupAccountSidW` + `NetLocalGroupAddMembers`. If `StartTraceW` returns `ERROR_ACCESS_DENIED` in the same login session, `FpsEtwMonitor` falls back asynchronously to allowlisted `ControlLocalElevated` commands (`fps-etw-start` / `fps-etw-stop`), which call `EventAccessControl` (`WMIGUID_QUERY | TRACELOG_ACCESS_REALTIME | TRACELOG_REGISTER_GUIDS`) and exit in ~50 ms (0 MB retained RAM). Uninstall calls `stop_fps_etw_session_if_running()`.
+- **`FpsOverlay` (`src/daemon/fps_overlay.hpp/.cpp`):** Pure Win32 layered window (`ControlLocalFpsHud`, `WS_POPUP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT`):
+  - Renders via `UpdateLayeredWindow` using a single cached 32-bit premultiplied ARGB `DIBSection` (plus scratch DIB for zero-halo `ANTIALIASED_QUALITY` drop-shadow text with `R,G,B <= A`), reallocated only when dimensions or DPI change.
+  - Zero DWM Acrylic/blur-behind overhead; uses SDF anti-aliased rounded background/border and Xiaolin Wu anti-aliased frametime/FPS curves with gradient fill, dashed reference lines (`8.3 / 16.7 ms` or `60 / 120 FPS`), and spike coloring.
+  - Auto-fits tightly to ticked `OsdMetricsConfig` flags across 3 layouts (`card`, `strip` 28 px at 96 DPI, `minimal` 0% background), handles `WM_DISPLAYCHANGE` / `WM_DPICHANGED` with 10 px corner clamping, and runs a `4 Hz` (`250 ms`) timer with `PaintKey` dirty-checking only while visible.
+  - Drag-unlock mode temporarily removes `WS_EX_TRANSPARENT`, displays a move hint border, persists `custom_x` / `custom_y` on `WM_LBUTTONUP`, and re-locks click-through.
+  - Live preview mode renders synthetic FPS data (`144 FPS`, `6.9 ms`, `AVG 138`, `1% 112`, `[PREVIEW]`) alongside live real CPU/GPU/RAM metrics.
+
+### Auto-Morph Coordination
+`main_daemon.cpp` coordinates `FpsMetricsEngine`, `GameActivityDetector`, `FpsEtwMonitor`, and `FpsOverlay` (owned by `TrayAndHud` on the Win32 message-loop thread). When Gaming OSD is active and `hide_mini_bar_in_game` is true, `HudState::suppressed_by_gaming_osd` hides the Mini Hardware Bar; when the game exits (or `Ctrl+Alt+F` disables the OSD), the Mini Hardware Bar restores to its exact previous edge and position.
+
+### Configuration Schema (`RulesConfig::osd`)
+Persisted in gitignored `config/rules.local.json` (template defaults in `config/rules.json`):
+- `OsdConfig`: `enabled` (`true`), `auto_switch_on_game` (`true`), `hide_mini_bar_in_game` (`true`), `layout` (`"card"|"strip"|"minimal"`), `corner` (`"top_left"|"top_right"|"bottom_left"|"bottom_right"|"custom"`), `custom_x` (`-1`), `custom_y` (`-1`), `opacity_pct` (`72`, range `0..90`), `graph_mode` (`"frametime"|"fps"`), `metrics` (`OsdMetricsConfig`).
+- `OsdMetricsConfig`: FPS defaults on (`show_fps`, `show_frametime`, `show_avg_fps`, `show_low_1pct`, `show_graph`, `show_api_and_app`); optional hardware toggles default off (`show_gpu_util`, `show_gpu_temp`, `show_gpu_vram`, `show_gpu_power_clock`, `show_cpu_util`, `show_cpu_temp`, `show_cpu_clock`, `show_ram`).

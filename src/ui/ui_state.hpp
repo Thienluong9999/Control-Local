@@ -89,6 +89,9 @@ struct UiSnapshotData {
     RulesConfig rules;
     uint64_t rules_sync_version = 0;
     bool hud_visible = false;
+    bool fps_osd_visible = false;
+    bool fps_osd_preview = false;
+    bool fps_osd_drag_unlocked = false;
     bool elevated_task_installed = false;
     bool autostart_enabled = false;
 
@@ -354,6 +357,15 @@ private:
                 if (auto it = d.find("hud_visible"); it != d.end() && it->is_boolean()) {
                     data_.hud_visible = it->get<bool>();
                 }
+                if (auto it = d.find("fps_osd_visible"); it != d.end() && it->is_boolean()) {
+                    data_.fps_osd_visible = it->get<bool>();
+                }
+                if (auto it = d.find("fps_osd_preview"); it != d.end() && it->is_boolean()) {
+                    data_.fps_osd_preview = it->get<bool>();
+                }
+                if (auto it = d.find("fps_osd_drag_unlocked"); it != d.end() && it->is_boolean()) {
+                    data_.fps_osd_drag_unlocked = it->get<bool>();
+                }
                 if (auto it = d.find("elevated_task_installed"); it != d.end() && it->is_boolean()) {
                     data_.elevated_task_installed = it->get<bool>();
                 }
@@ -470,6 +482,56 @@ private:
                     publish_locked();
                 }
                 push_toast(vis ? "Đã hiện Mini Hardware Bar" : "Đã ẩn Mini Hardware Bar", true);
+                return;
+            }
+            if (c.cmd == "toggle_fps_overlay") {
+                bool vis = data.value("fps_osd_visible", false);
+                {
+                    std::lock_guard<std::mutex> lk(data_mtx_);
+                    data_.fps_osd_visible = vis;
+                    publish_locked();
+                }
+                push_toast(vis ? "Đã bật Gaming OSD" : "Đã tắt Gaming OSD", true);
+                return;
+            }
+            if (c.cmd == "update_osd_config") {
+                {
+                    std::lock_guard<std::mutex> lk(data_mtx_);
+                    if (auto it = data.find("rules"); it != data.end() && it->is_object()) {
+                        it->get_to(data_.rules);
+                    } else if (auto it2 = data.find("osd"); it2 != data.end() && it2->is_object()) {
+                        it2->get_to(data_.rules.osd);
+                    }
+                    ++data_.rules_sync_version;
+                    publish_locked();
+                }
+                push_toast("Đã cập nhật Gaming OSD", true, 1800);
+                return;
+            }
+            if (c.cmd == "preview_osd") {
+                bool act = data.value("preview_active", false);
+                int dur = data.value("duration_sec", 10);
+                {
+                    std::lock_guard<std::mutex> lk(data_mtx_);
+                    data_.fps_osd_preview = act;
+                    publish_locked();
+                }
+                push_toast(act ? ("Đang xem trước Gaming OSD (" + std::to_string(dur) + "s)") : "Đã tắt xem trước OSD", true, 2500);
+                return;
+            }
+            if (c.cmd == "reset_fps_stats") {
+                push_toast("Đã đặt lại Average & 1% Low FPS", true, 2200);
+                return;
+            }
+            if (c.cmd == "toggle_fps_drag_unlock") {
+                bool unl = data.value("fps_osd_drag_unlocked", false);
+                {
+                    std::lock_guard<std::mutex> lk(data_mtx_);
+                    data_.fps_osd_drag_unlocked = unl;
+                    if (unl) data_.fps_osd_visible = true;
+                    publish_locked();
+                }
+                push_toast(unl ? "Đã mở khóa kéo thả OSD (thả chuột để khóa lại)" : "Đã khóa xuyên chuột OSD", true, 3000);
                 return;
             }
             if (c.cmd == "set_autostart") {

@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "v1.4.0",
+    [string]$Version = "v1.5.0",
     [switch]$IncludeLocalConfig,
     [string]$OutDir = ""
 )

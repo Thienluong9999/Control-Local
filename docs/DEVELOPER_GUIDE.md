@@ -36,10 +36,10 @@ Control Local/
 │   ├── main_app.cpp                 # Multi-call entry point (--daemon / --ui / --elevated / --install-task / --uninstall) + Per-Monitor DPI v2
 │   ├── common/                      # Shared types, config loader, keep-alive IPC, setup_uninstall.cpp, storage_match.hpp, Win32 helpers
 │   ├── controllers/                 # 8 IHwController implementations + registry
-│   ├── daemon/                      # Telemetry, Tiny-ML, SafetyGuard, AiBridge, StorageScanner, Tray/HUD
-│   ├── elevated/                    # --elevated mode (strictly allowlisted, read-only storage)
+│   ├── daemon/                      # Telemetry, Tiny-ML, SafetyGuard, AiBridge, StorageScanner, fps_metrics.*, fps_etw.*, fps_overlay.*, Tray/HUD
+│   ├── elevated/                    # --elevated mode (strictly allowlisted: standby, service, read-only storage, fps-etw-start/stop)
 │   └── ui/                          # --ui mode: DX11 + Dear ImGui dashboard & panels (4 main tabs + Settings/Logs)
-├── tests/                           # C++ unit & regression tests (CTest)
+├── tests/                           # C++ unit & regression tests (CTest, incl. test_fps_metrics.cpp)
 └── tools/
     └── train_gatekeeper.py          # Hardware-adaptive offline GBDT trainer (--ram-gb, --vram-mb)
 ```
@@ -93,6 +93,12 @@ To add a new panel:
 3. Keep storage commands **strictly read-only** — never add `DeleteFileW`, `RemoveDirectoryW`, or `SHFileOperationW` to `src/elevated/main_elevated.cpp`.
 4. Write compact JSON output and exit immediately so the elevated process retains 0 MB RAM.
 
+### F. Adding a New Customizable Gaming OSD Metric
+1. Add a `bool show_<metric> = false;` field (and update `to_json` / `from_json` using `json_get_opt`) in `OsdMetricsConfig` inside `src/common/types.hpp` and mirror its default in `config/rules.json`.
+2. Update `FpsOverlay` (`src/daemon/fps_overlay.cpp`) layout measurement, `PaintKey` dirty-check, and rendering for `card`, `strip`, and `minimal` modes so the window auto-fits tightly when toggled.
+3. Add the corresponding checkbox (and optional preset toggle) in the `Gaming OSD & FPS` card inside `src/ui/panels/panel_rules_ml.cpp` so changes auto-save via `update_osd_config`.
+4. Add JSON round-trip assertions in `tests/test_ipc_config.cpp` and verify `test_fps_metrics` / `test_ipc_config` pass.
+
 ---
 
 ## 3. Build, Test & Verification Commands
@@ -101,7 +107,7 @@ To add a new panel:
 # Build Release (0 errors, 0 /W4 warnings expected)
 powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\build.ps1" -Config Release
 
-# Run full CTest suite (6/6 tests)
+# Run full CTest suite (7/7 tests)
 ctest --test-dir "build" --output-on-failure
 
 # Package standalone portable Release .zip (static /MT CRT — no VC++ Redistributable required)
@@ -142,3 +148,9 @@ nvidia-smi --query-gpu=memory.used,memory.free,utilization.gpu --format=csv
    - **No periodic `schtasks.exe` spawning** — use `GetFileAttributesW` on `%WINDIR%\System32\Tasks\ControlLocalElevated` for status checks, reserving `schtasks.exe` strictly for explicit install/uninstall actions.
    - **Keep-alive overlapped IPC must honor `stop_event_`** on every wait (`OVERLAPPED` read/write/connect) so daemon shutdown never hangs waiting on an idle connected Dashboard pipe.
    - **Keep `pdh_igpu_query_` lazy & UI-gated** (`include_igpu == true` only while the Dashboard is open) and keep UI snapshot reads zero-copy via `std::shared_ptr<const UiSnapshotData>`.
+8. **Gaming OSD & ETW Invariants (v1.5.0+):**
+   - **Zero DWM blur-behind:** `FpsOverlay` must use flat premultiplied ARGB `UpdateLayeredWindow` only — never `DwmEnableBlurBehindWindow`, Acrylic, or Mica.
+   - **Zero `d3d11.dll` in daemon:** keep `FpsOverlay` and `FpsEtwMonitor` pure Win32 / GDI DIB with zero graphics DLL dependencies.
+   - **Zero game hooks or memory reads:** FPS telemetry must come strictly from kernel-filtered ETW events (never DirectX/Vulkan hooks, DLL injection, or `PROCESS_VM_READ`).
+   - **ETW stopped when idle:** `FpsEtwMonitor` must stop whenever the daemon is in desktop Mini Bar mode with no game/preview active so idle CPU stays near `~0.03%`.
+   - **4 Hz dirty-checked timer:** kill the `FpsOverlay` redraw timer completely while hidden and reallocate the DIB buffer only on size or DPI change.

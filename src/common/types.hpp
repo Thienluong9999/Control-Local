@@ -202,6 +202,55 @@ struct ProcessInfo {
     std::string bg_policy = "keep_alive";
 };
 
+struct FpsTelemetry {
+    bool active = false;
+    bool etw_running = false;
+    bool needs_etw_permission = false;
+    bool game_detected = false;
+    uint32_t target_pid = 0;
+    std::string target_name;
+    std::string api_tag;
+    double fps = 0.0;
+    double frametime_ms = 0.0;
+    double raw_frametime_ms = 0.0;
+    double avg_fps = 0.0;
+    double low_1pct_fps = 0.0;
+    std::vector<float> graph_frametimes_ms;
+    std::vector<float> graph_fps;
+};
+
+struct OsdMetricsConfig {
+    bool show_fps = true;
+    bool show_frametime = true;
+    bool show_avg_fps = true;
+    bool show_low_1pct = true;
+    bool show_graph = true;
+    bool show_api_and_app = true;
+    bool show_gpu_util = false;
+    bool show_gpu_temp = false;
+    bool show_gpu_vram = false;
+    bool show_gpu_power_clock = false;
+    bool show_cpu_util = false;
+    bool show_cpu_temp = false;
+    bool show_cpu_clock = false;
+    bool show_ram = false;
+    bool operator==(const OsdMetricsConfig&) const = default;
+};
+
+struct OsdConfig {
+    bool enabled = true;
+    bool auto_switch_on_game = true;
+    bool hide_mini_bar_in_game = true;
+    std::string layout = "card";
+    std::string corner = "top_left";
+    int custom_x = -1;
+    int custom_y = -1;
+    int opacity_pct = 72;
+    std::string graph_mode = "frametime";
+    OsdMetricsConfig metrics;
+    bool operator==(const OsdConfig&) const = default;
+};
+
 struct TelemetrySnapshot {
     int64_t timestamp_ms = 0;
     std::string cpu_name;
@@ -250,6 +299,7 @@ struct TelemetrySnapshot {
     bool bg_group_paused = false;
     std::string active_power_plan;
     bool transparency_enabled = true;
+    FpsTelemetry fps;
 };
 
 struct MlDecision {
@@ -377,6 +427,7 @@ struct RulesConfig {
     std::string hud_dock_edge = "top";
     int hud_pos_x = -1;
     int hud_pos_y = -1;
+    OsdConfig osd;
 };
 
 struct MlStats {
@@ -494,6 +545,103 @@ inline void from_json(const nlohmann::json& j, ProcessInfo& p) {
     json_get_opt(j, "bg_policy", p.bg_policy);
 }
 
+inline void to_json(nlohmann::json& j, const FpsTelemetry& f) {
+    j = nlohmann::json{
+        {"active", f.active},
+        {"etw_running", f.etw_running},
+        {"needs_etw_permission", f.needs_etw_permission},
+        {"game_detected", f.game_detected},
+        {"target_pid", f.target_pid},
+        {"target_name", f.target_name},
+        {"api_tag", f.api_tag},
+        {"fps", f.fps},
+        {"frametime_ms", f.frametime_ms},
+        {"raw_frametime_ms", f.raw_frametime_ms},
+        {"avg_fps", f.avg_fps},
+        {"low_1pct_fps", f.low_1pct_fps},
+        {"graph_frametimes_ms", f.graph_frametimes_ms},
+        {"graph_fps", f.graph_fps}
+    };
+}
+inline void from_json(const nlohmann::json& j, FpsTelemetry& f) {
+    json_get_opt(j, "active", f.active);
+    json_get_opt(j, "etw_running", f.etw_running);
+    json_get_opt(j, "needs_etw_permission", f.needs_etw_permission);
+    json_get_opt(j, "game_detected", f.game_detected);
+    json_get_opt(j, "target_pid", f.target_pid);
+    json_get_opt(j, "target_name", f.target_name);
+    json_get_opt(j, "api_tag", f.api_tag);
+    json_get_opt(j, "fps", f.fps);
+    json_get_opt(j, "frametime_ms", f.frametime_ms);
+    json_get_opt(j, "raw_frametime_ms", f.raw_frametime_ms);
+    json_get_opt(j, "avg_fps", f.avg_fps);
+    json_get_opt(j, "low_1pct_fps", f.low_1pct_fps);
+    json_get_opt(j, "graph_frametimes_ms", f.graph_frametimes_ms);
+    json_get_opt(j, "graph_fps", f.graph_fps);
+}
+
+inline void to_json(nlohmann::json& j, const OsdMetricsConfig& m) {
+    j = nlohmann::json{
+        {"show_fps", m.show_fps},
+        {"show_frametime", m.show_frametime},
+        {"show_avg_fps", m.show_avg_fps},
+        {"show_low_1pct", m.show_low_1pct},
+        {"show_graph", m.show_graph},
+        {"show_api_and_app", m.show_api_and_app},
+        {"show_gpu_util", m.show_gpu_util},
+        {"show_gpu_temp", m.show_gpu_temp},
+        {"show_gpu_vram", m.show_gpu_vram},
+        {"show_gpu_power_clock", m.show_gpu_power_clock},
+        {"show_cpu_util", m.show_cpu_util},
+        {"show_cpu_temp", m.show_cpu_temp},
+        {"show_cpu_clock", m.show_cpu_clock},
+        {"show_ram", m.show_ram}
+    };
+}
+inline void from_json(const nlohmann::json& j, OsdMetricsConfig& m) {
+    json_get_opt(j, "show_fps", m.show_fps);
+    json_get_opt(j, "show_frametime", m.show_frametime);
+    json_get_opt(j, "show_avg_fps", m.show_avg_fps);
+    json_get_opt(j, "show_low_1pct", m.show_low_1pct);
+    json_get_opt(j, "show_graph", m.show_graph);
+    json_get_opt(j, "show_api_and_app", m.show_api_and_app);
+    json_get_opt(j, "show_gpu_util", m.show_gpu_util);
+    json_get_opt(j, "show_gpu_temp", m.show_gpu_temp);
+    json_get_opt(j, "show_gpu_vram", m.show_gpu_vram);
+    json_get_opt(j, "show_gpu_power_clock", m.show_gpu_power_clock);
+    json_get_opt(j, "show_cpu_util", m.show_cpu_util);
+    json_get_opt(j, "show_cpu_temp", m.show_cpu_temp);
+    json_get_opt(j, "show_cpu_clock", m.show_cpu_clock);
+    json_get_opt(j, "show_ram", m.show_ram);
+}
+
+inline void to_json(nlohmann::json& j, const OsdConfig& o) {
+    j = nlohmann::json{
+        {"enabled", o.enabled},
+        {"auto_switch_on_game", o.auto_switch_on_game},
+        {"hide_mini_bar_in_game", o.hide_mini_bar_in_game},
+        {"layout", o.layout},
+        {"corner", o.corner},
+        {"custom_x", o.custom_x},
+        {"custom_y", o.custom_y},
+        {"opacity_pct", o.opacity_pct},
+        {"graph_mode", o.graph_mode},
+        {"metrics", o.metrics}
+    };
+}
+inline void from_json(const nlohmann::json& j, OsdConfig& o) {
+    json_get_opt(j, "enabled", o.enabled);
+    json_get_opt(j, "auto_switch_on_game", o.auto_switch_on_game);
+    json_get_opt(j, "hide_mini_bar_in_game", o.hide_mini_bar_in_game);
+    json_get_opt(j, "layout", o.layout);
+    json_get_opt(j, "corner", o.corner);
+    json_get_opt(j, "custom_x", o.custom_x);
+    json_get_opt(j, "custom_y", o.custom_y);
+    json_get_opt(j, "opacity_pct", o.opacity_pct);
+    json_get_opt(j, "graph_mode", o.graph_mode);
+    json_get_opt(j, "metrics", o.metrics);
+}
+
 inline void to_json(nlohmann::json& j, const TelemetrySnapshot& t) {
     j = nlohmann::json{
         {"timestamp_ms", t.timestamp_ms},
@@ -542,7 +690,8 @@ inline void to_json(nlohmann::json& j, const TelemetrySnapshot& t) {
         {"bg_heavy_ram_gb", t.bg_heavy_ram_gb},
         {"bg_group_paused", t.bg_group_paused},
         {"active_power_plan", t.active_power_plan},
-        {"transparency_enabled", t.transparency_enabled}
+        {"transparency_enabled", t.transparency_enabled},
+        {"fps", t.fps}
     };
 }
 inline void from_json(const nlohmann::json& j, TelemetrySnapshot& t) {
@@ -593,6 +742,7 @@ inline void from_json(const nlohmann::json& j, TelemetrySnapshot& t) {
     json_get_opt(j, "bg_group_paused", t.bg_group_paused);
     json_get_opt(j, "active_power_plan", t.active_power_plan);
     json_get_opt(j, "transparency_enabled", t.transparency_enabled);
+    json_get_opt(j, "fps", t.fps);
 }
 
 inline void to_json(nlohmann::json& j, const MlDecision& m) {
@@ -825,7 +975,8 @@ inline void to_json(nlohmann::json& j, const RulesConfig& r) {
         {"onboarding_done", r.onboarding_done},
         {"hud_dock_edge", r.hud_dock_edge},
         {"hud_pos_x", r.hud_pos_x},
-        {"hud_pos_y", r.hud_pos_y}
+        {"hud_pos_y", r.hud_pos_y},
+        {"osd", r.osd}
     };
 }
 inline void from_json(const nlohmann::json& j, RulesConfig& r) {
@@ -855,6 +1006,7 @@ inline void from_json(const nlohmann::json& j, RulesConfig& r) {
     json_get_opt(j, "hud_dock_edge", r.hud_dock_edge);
     json_get_opt(j, "hud_pos_x", r.hud_pos_x);
     json_get_opt(j, "hud_pos_y", r.hud_pos_y);
+    json_get_opt(j, "osd", r.osd);
 }
 
 inline void to_json(nlohmann::json& j, const MlStats& s) {

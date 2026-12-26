@@ -26,6 +26,10 @@ constexpr UINT kMsgTrayIcon = WM_APP + 1;
 constexpr UINT kMsgUpdateUi = WM_APP + 2;
 constexpr UINT kMsgShowPermsDialog = WM_APP + 3;
 constexpr int kHotkeyToggleHud = 1001;
+constexpr int kHotkeyToggleFpsOsd = 1002;
+constexpr int kHotkeyCycleOsdLayout = 1003;
+constexpr int kHotkeyToggleOsdDrag = 1004;
+constexpr int kHotkeyResetFpsStats = 1005;
 constexpr UINT_PTR kTimerTrimFlash = 3001;
 
 constexpr UINT kMenuToggleHud = 2001;
@@ -42,6 +46,24 @@ constexpr UINT kMenuToggleAutostart = 2030;
 constexpr UINT kMenuInstallElevated = 2031;
 constexpr UINT kMenuOpenPermsDlg = 2032;
 constexpr UINT kMenuUninstall = 2033;
+constexpr UINT kMenuOsdToggle = 2040;
+constexpr UINT kMenuOsdAutoSwitch = 2041;
+constexpr UINT kMenuOsdLayoutCard = 2042;
+constexpr UINT kMenuOsdLayoutStrip = 2043;
+constexpr UINT kMenuOsdLayoutMinimal = 2044;
+constexpr UINT kMenuOsdCornerTL = 2045;
+constexpr UINT kMenuOsdCornerTR = 2046;
+constexpr UINT kMenuOsdCornerBL = 2047;
+constexpr UINT kMenuOsdCornerBR = 2048;
+constexpr UINT kMenuOsdUnlockDrag = 2049;
+constexpr UINT kMenuOsdOp0 = 2050;
+constexpr UINT kMenuOsdOp45 = 2051;
+constexpr UINT kMenuOsdOp72 = 2052;
+constexpr UINT kMenuOsdOp88 = 2053;
+constexpr UINT kMenuOsdGraphFt = 2054;
+constexpr UINT kMenuOsdGraphFps = 2055;
+constexpr UINT kMenuOsdPreview = 2056;
+constexpr UINT kMenuOsdResetStats = 2057;
 constexpr UINT kMenuQuit = 2099;
 
 constexpr UINT kHudMenuTop = 2101;
@@ -283,6 +305,10 @@ TrayAndHud::~TrayAndHud() {
     if (tray_hwnd_) {
         HWND hw = static_cast<HWND>(tray_hwnd_);
         UnregisterHotKey(hw, kHotkeyToggleHud);
+        UnregisterHotKey(hw, kHotkeyToggleFpsOsd);
+        UnregisterHotKey(hw, kHotkeyCycleOsdLayout);
+        UnregisterHotKey(hw, kHotkeyToggleOsdDrag);
+        UnregisterHotKey(hw, kHotkeyResetFpsStats);
         NOTIFYICONDATAW nid{};
         nid.cbSize = sizeof(nid);
         nid.hWnd = hw;
@@ -364,6 +390,8 @@ TrayAndHud::HudPaintKey TrayAndHud::compute_hud_paint_key(const HudState& s) con
     k.rtx_vram_total_mb = static_cast<int>(std::llround(s.telemetry.rtx_vram_total_mb / 102.4));
     k.rtx_power_w = static_cast<int>(std::llround(s.telemetry.rtx_power_w));
     k.trim_flashing = (win::now_epoch_ms() < trim_flash_until_ms_);
+    k.fps_active = s.telemetry.fps.active;
+    k.fps_int = s.telemetry.fps.active ? static_cast<int>(std::llround(s.telemetry.fps.fps)) : -1;
     k.edge = dock_edge_;
     return k;
 }
@@ -393,6 +421,10 @@ bool TrayAndHud::init(void* hinstance, TrayCallbacks callbacks,
     tray_hwnd_ = th;
 
     RegisterHotKey(th, kHotkeyToggleHud, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'H');
+    RegisterHotKey(th, kHotkeyToggleFpsOsd, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'F');
+    RegisterHotKey(th, kHotkeyCycleOsdLayout, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'G');
+    RegisterHotKey(th, kHotkeyToggleOsdDrag, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 'F');
+    RegisterHotKey(th, kHotkeyResetFpsStats, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'R');
 
     // Add tray icon
     HICON ico = create_colored_dot_icon(icon_color_for_state(0));
@@ -436,6 +468,33 @@ bool TrayAndHud::init(void* hinstance, TrayCallbacks callbacks,
     apply_dock_geometry(dock_edge_, initial_x, initial_y, false);
     ShowWindow(hh, SW_SHOWNOACTIVATE);
     UpdateWindow(hh);
+
+    FpsOverlayCallbacks ocb;
+    ocb.on_custom_position_saved = [this](int x, int y) {
+        OsdConfig updated;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            state_.osd.corner = "custom";
+            state_.osd.custom_x = x;
+            state_.osd.custom_y = y;
+            state_.fps_osd_drag_unlocked = false;
+            updated = state_.osd;
+        }
+        if (cb_.on_update_osd_config) cb_.on_update_osd_config(updated);
+    };
+    ocb.on_drag_lock_changed = [this](bool unlocked) {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            state_.fps_osd_drag_unlocked = unlocked;
+        }
+        if (cb_.on_osd_drag_lock_changed) cb_.on_osd_drag_lock_changed(unlocked);
+    };
+    ocb.on_sample_fps = [this](int64_t now_ms) -> FpsTelemetry {
+        if (cb_.on_sample_fps) return cb_.on_sample_fps(now_ms);
+        std::lock_guard<std::mutex> lk(mtx_);
+        return state_.telemetry.fps;
+    };
+    fps_overlay_.init(hi, std::move(ocb));
     return true;
 }
 
@@ -565,14 +624,30 @@ void TrayAndHud::apply_hud_visibility() {
     }
     bool hide_fs = s.auto_hide_fullscreen && (s.telemetry.is_exclusive_fullscreen || s.telemetry.is_fullscreen);
     HWND hh = static_cast<HWND>(hud_hwnd_);
-    if (wants && !hide_fs) {
+    if (wants && !hide_fs && !s.suppressed_by_gaming_osd) {
         if (!IsWindowVisible(hh)) ShowWindow(hh, SW_SHOWNOACTIVATE);
     } else {
         if (IsWindowVisible(hh)) {
             ShowWindow(hh, SW_HIDE);
-            EmptyWorkingSet(GetCurrentProcess());
+            if (!s.suppressed_by_gaming_osd) EmptyWorkingSet(GetCurrentProcess());
         }
     }
+}
+
+void TrayAndHud::apply_fps_overlay_state() {
+    FpsOverlayData od;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        od.telemetry = state_.telemetry;
+        od.osd = state_.osd;
+        od.ram_warn_gb = state_.ram_warn_gb;
+        od.ram_critical_gb = state_.ram_critical_gb;
+        od.thermal_warn_c = state_.thermal_warn_c;
+        od.visible = state_.fps_osd_visible;
+        od.preview_mode = state_.fps_osd_preview;
+        od.drag_unlocked = state_.fps_osd_drag_unlocked;
+    }
+    fps_overlay_.update(od);
 }
 
 void TrayAndHud::show_tray_menu() {
@@ -586,6 +661,57 @@ void TrayAndHud::show_tray_menu() {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, kMenuToggleHud, L"Hi\u1EC7n / \u1EA8n Hardware Bar (Ctrl+Alt+H)");
     AppendMenuW(menu, MF_STRING, kMenuOpenUi, L"M\u1EDF Full UI");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
+    HMENU osd_menu = CreatePopupMenu();
+    if (osd_menu) {
+        AppendMenuW(osd_menu, MF_STRING | (s.fps_osd_visible ? MF_CHECKED : 0), kMenuOsdToggle,
+                    L"B\u1EADt/T\u1EAFt (Ctrl+Alt+F)");
+        AppendMenuW(osd_menu, MF_STRING | (s.osd.auto_switch_on_game ? MF_CHECKED : 0), kMenuOsdAutoSwitch,
+                    L"T\u1EF1 chuy\u1EC3n khi v\u00E0o/tho\u00E1t game");
+        AppendMenuW(osd_menu, MF_SEPARATOR, 0, nullptr);
+
+        HMENU lay_menu = CreatePopupMenu();
+        if (lay_menu) {
+            AppendMenuW(lay_menu, MF_STRING | (s.osd.layout == "card" ? MF_CHECKED : 0), kMenuOsdLayoutCard, L"Th\u1EBB k\u00EDnh t\u1ED1i");
+            AppendMenuW(lay_menu, MF_STRING | (s.osd.layout == "strip" ? MF_CHECKED : 0), kMenuOsdLayoutStrip, L"Thanh si\u00EAu m\u1EA3nh");
+            AppendMenuW(lay_menu, MF_STRING | (s.osd.layout == "minimal" ? MF_CHECKED : 0), kMenuOsdLayoutMinimal, L"Trong su\u1ED1t 0%");
+            AppendMenuW(osd_menu, MF_POPUP, reinterpret_cast<UINT_PTR>(lay_menu), L"Ki\u1EC3u hi\u1EC3n th\u1ECB");
+        }
+
+        HMENU pos_menu = CreatePopupMenu();
+        if (pos_menu) {
+            AppendMenuW(pos_menu, MF_STRING | (s.osd.corner == "top_left" ? MF_CHECKED : 0), kMenuOsdCornerTL, L"Tr\u00EAn - Tr\u00E1i");
+            AppendMenuW(pos_menu, MF_STRING | (s.osd.corner == "top_right" ? MF_CHECKED : 0), kMenuOsdCornerTR, L"Tr\u00EAn - Ph\u1EA3i");
+            AppendMenuW(pos_menu, MF_STRING | (s.osd.corner == "bottom_left" ? MF_CHECKED : 0), kMenuOsdCornerBL, L"D\u01B0\u1EDBi - Tr\u00E1i");
+            AppendMenuW(pos_menu, MF_STRING | (s.osd.corner == "bottom_right" ? MF_CHECKED : 0), kMenuOsdCornerBR, L"D\u01B0\u1EDBi - Ph\u1EA3i");
+            AppendMenuW(pos_menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(pos_menu, MF_STRING | (s.fps_osd_drag_unlocked ? MF_CHECKED : 0), kMenuOsdUnlockDrag,
+                        L"M\u1EDF kh\u00F3a k\u00E9o (Ctrl+Alt+Shift+F)");
+            AppendMenuW(osd_menu, MF_POPUP, reinterpret_cast<UINT_PTR>(pos_menu), L"V\u1ECB tr\u00ED");
+        }
+
+        HMENU op_menu = CreatePopupMenu();
+        if (op_menu) {
+            AppendMenuW(op_menu, MF_STRING | (s.osd.opacity_pct == 0 ? MF_CHECKED : 0), kMenuOsdOp0, L"0%");
+            AppendMenuW(op_menu, MF_STRING | (s.osd.opacity_pct == 45 ? MF_CHECKED : 0), kMenuOsdOp45, L"45%");
+            AppendMenuW(op_menu, MF_STRING | (s.osd.opacity_pct == 72 ? MF_CHECKED : 0), kMenuOsdOp72, L"72%");
+            AppendMenuW(op_menu, MF_STRING | (s.osd.opacity_pct == 88 ? MF_CHECKED : 0), kMenuOsdOp88, L"88%");
+            AppendMenuW(osd_menu, MF_POPUP, reinterpret_cast<UINT_PTR>(op_menu), L"\u0110\u1ED9 m\u1EDD");
+        }
+
+        HMENU gr_menu = CreatePopupMenu();
+        if (gr_menu) {
+            AppendMenuW(gr_menu, MF_STRING | (s.osd.graph_mode != "fps" ? MF_CHECKED : 0), kMenuOsdGraphFt, L"Frametime (ms)");
+            AppendMenuW(gr_menu, MF_STRING | (s.osd.graph_mode == "fps" ? MF_CHECKED : 0), kMenuOsdGraphFps, L"FPS");
+            AppendMenuW(osd_menu, MF_POPUP, reinterpret_cast<UINT_PTR>(gr_menu), L"Bi\u1EC3u \u0111\u1ED3");
+        }
+
+        AppendMenuW(osd_menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(osd_menu, MF_STRING, kMenuOsdPreview, L"Xem tr\u01B0\u1EDBc 10s");
+        AppendMenuW(osd_menu, MF_STRING, kMenuOsdResetStats, L"Reset Avg/1% Low (Ctrl+Alt+R)");
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(osd_menu), L"Gaming OSD & FPS");
+    }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (s.mode == OperatingMode::Auto ? MF_CHECKED : 0), kMenuModeAuto, L"Ch\u1EBF \u0111\u1ED9: Auto");
     AppendMenuW(menu, MF_STRING | (s.mode == OperatingMode::Gaming ? MF_CHECKED : 0), kMenuModeGaming, L"Ch\u1EBF \u0111\u1ED9: Gaming");
@@ -706,17 +832,33 @@ void TrayAndHud::paint_hud_horizontal(void* mem_dc, int w, int h, const HudState
     // GPU metric (width 196)
     COLORREF gpu_col = (s.telemetry.rtx_temp_c >= s.thermal_warn_c) ? RGB(248, 113, 113) : RGB(196, 181, 253);
     if (s.telemetry.nvml_available) {
-        swprintf_s(buf, L"GPU %.0f\u00B0C %.1f/%.1fG %.0fW",
-                   s.telemetry.rtx_temp_c,
-                   s.telemetry.rtx_vram_used_mb / 1024.0,
-                   s.telemetry.rtx_vram_total_mb / 1024.0,
-                   s.telemetry.rtx_power_w);
+        if (s.telemetry.fps.active) {
+            swprintf_s(buf, L"GPU %.0f\u00B0C %.1f/%.1fG",
+                       s.telemetry.rtx_temp_c,
+                       s.telemetry.rtx_vram_used_mb / 1024.0,
+                       s.telemetry.rtx_vram_total_mb / 1024.0);
+        } else {
+            swprintf_s(buf, L"GPU %.0f\u00B0C %.1f/%.1fG %.0fW",
+                       s.telemetry.rtx_temp_c,
+                       s.telemetry.rtx_vram_used_mb / 1024.0,
+                       s.telemetry.rtx_vram_total_mb / 1024.0,
+                       s.telemetry.rtx_power_w);
+        }
     } else {
         swprintf_s(buf, L"GPU N/A");
     }
     SetTextColor(mem, gpu_col);
     RECT r_gpu = {x, 0, x + scale_px(196), h};
     DrawTextW(mem, buf, -1, &r_gpu, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    if (s.telemetry.fps.active) {
+        wchar_t fbuf[24]{};
+        swprintf_s(fbuf, L"%.0f FPS", s.telemetry.fps.fps);
+        COLORREF fcol = (s.telemetry.fps.fps >= 60.0) ? RGB(74, 222, 128)
+                      : (s.telemetry.fps.fps >= 30.0) ? RGB(250, 204, 21)
+                      : RGB(248, 113, 113);
+        SetTextColor(mem, fcol);
+        DrawTextW(mem, fbuf, -1, &r_gpu, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    }
     x += scale_px(202); // 196 + 6
 
     // Quick action buttons
@@ -1381,6 +1523,22 @@ long long __stdcall TrayAndHud::tray_wnd_proc(void* hwnd_p, unsigned int msg, un
                 self->toggle_hud();
                 return 0;
             }
+            if (wp == kHotkeyToggleFpsOsd) {
+                if (self->cb_.on_toggle_fps_osd) self->cb_.on_toggle_fps_osd();
+                return 0;
+            }
+            if (wp == kHotkeyCycleOsdLayout) {
+                if (self->cb_.on_cycle_osd_layout) self->cb_.on_cycle_osd_layout();
+                return 0;
+            }
+            if (wp == kHotkeyToggleOsdDrag) {
+                if (self->cb_.on_toggle_osd_drag) self->cb_.on_toggle_osd_drag();
+                return 0;
+            }
+            if (wp == kHotkeyResetFpsStats) {
+                if (self->cb_.on_reset_fps_stats) self->cb_.on_reset_fps_stats();
+                return 0;
+            }
             break;
         case kMsgShowPermsDialog:
             self->show_permissions_dialog_ui(wp != 0);
@@ -1402,6 +1560,7 @@ long long __stdcall TrayAndHud::tray_wnd_proc(void* hwnd_p, unsigned int msg, un
                     }
                 }
             }
+            self->apply_fps_overlay_state();
             return 0;
         case kMsgTrayIcon:
             if (lp == WM_RBUTTONUP) {
@@ -1441,6 +1600,32 @@ long long __stdcall TrayAndHud::tray_wnd_proc(void* hwnd_p, unsigned int msg, un
             }
             else if (id == kMenuUninstall && self->cb_.on_uninstall) {
                 self->cb_.on_uninstall();
+            }
+            else if (id == kMenuOsdToggle && self->cb_.on_toggle_fps_osd) self->cb_.on_toggle_fps_osd();
+            else if (id == kMenuOsdPreview && self->cb_.on_preview_osd) self->cb_.on_preview_osd();
+            else if (id == kMenuOsdUnlockDrag && self->cb_.on_toggle_osd_drag) self->cb_.on_toggle_osd_drag();
+            else if (id == kMenuOsdResetStats && self->cb_.on_reset_fps_stats) self->cb_.on_reset_fps_stats();
+            else if (id >= kMenuOsdAutoSwitch && id <= kMenuOsdGraphFps) {
+                OsdConfig cfg;
+                {
+                    std::lock_guard<std::mutex> lk(self->mtx_);
+                    cfg = self->state_.osd;
+                }
+                if (id == kMenuOsdAutoSwitch) cfg.auto_switch_on_game = !cfg.auto_switch_on_game;
+                else if (id == kMenuOsdLayoutCard) cfg.layout = "card";
+                else if (id == kMenuOsdLayoutStrip) cfg.layout = "strip";
+                else if (id == kMenuOsdLayoutMinimal) cfg.layout = "minimal";
+                else if (id == kMenuOsdCornerTL) cfg.corner = "top_left";
+                else if (id == kMenuOsdCornerTR) cfg.corner = "top_right";
+                else if (id == kMenuOsdCornerBL) cfg.corner = "bottom_left";
+                else if (id == kMenuOsdCornerBR) cfg.corner = "bottom_right";
+                else if (id == kMenuOsdOp0) cfg.opacity_pct = 0;
+                else if (id == kMenuOsdOp45) cfg.opacity_pct = 45;
+                else if (id == kMenuOsdOp72) cfg.opacity_pct = 72;
+                else if (id == kMenuOsdOp88) cfg.opacity_pct = 88;
+                else if (id == kMenuOsdGraphFt) cfg.graph_mode = "frametime";
+                else if (id == kMenuOsdGraphFps) cfg.graph_mode = "fps";
+                if (self->cb_.on_update_osd_config) self->cb_.on_update_osd_config(cfg);
             }
             else if (id == kMenuQuit && self->cb_.on_quit) self->cb_.on_quit();
             return 0;
