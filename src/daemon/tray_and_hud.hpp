@@ -10,6 +10,16 @@
 
 namespace cl {
 
+enum class HudDockEdge {
+    Top,
+    Bottom,
+    Left,
+    Right
+};
+
+HudDockEdge dock_edge_from_string(const std::string& s);
+const char* dock_edge_to_string(HudDockEdge edge);
+
 struct HudState {
     TelemetrySnapshot telemetry;
     OperatingMode mode = OperatingMode::Auto;
@@ -34,6 +44,7 @@ struct TrayCallbacks {
     std::function<void()> on_open_approvals;
     std::function<void()> on_start_game_mode;
     std::function<void()> on_start_ai_mode;
+    std::function<void(const std::string& edge, int x, int y)> on_hud_dock_changed;
     std::function<void()> on_quit;
 };
 
@@ -45,7 +56,10 @@ public:
     TrayAndHud(const TrayAndHud&) = delete;
     TrayAndHud& operator=(const TrayAndHud&) = delete;
 
-    bool init(void* hinstance, TrayCallbacks callbacks);
+    bool init(void* hinstance, TrayCallbacks callbacks,
+              const std::string& initial_edge = "top",
+              int initial_x = -1,
+              int initial_y = -1);
     void update_state(const HudState& state);
     void set_hud_visible(bool visible);
     void toggle_hud();
@@ -62,10 +76,15 @@ private:
 
     void update_tray_icon();
     void show_tray_menu();
+    void show_hud_context_menu();
     void paint_hud();
+    void paint_hud_horizontal(void* mem_dc, int w, int h, const HudState& s, void* font);
+    void paint_hud_vertical(void* mem_dc, int w, int h, const HudState& s, void* font, void* small_font);
     void handle_hud_click(int x, int y);
+    void apply_dock_geometry(HudDockEdge edge, int preferred_x, int preferred_y, bool notify);
     void snap_hud_to_edge();
     void apply_hud_visibility();
+    int scale_px(int px) const;
 
     void* hinstance_ = nullptr;
     void* tray_hwnd_ = nullptr;
@@ -76,8 +95,13 @@ private:
     mutable std::mutex mtx_;
     HudState state_;
     bool user_wants_hud_ = true;
+    HudDockEdge dock_edge_ = HudDockEdge::Top;
+    int hud_w_ = 960;
+    int hud_h_ = 34;
+    bool in_apply_geom_ = false;
     bool hud_hovered_ = false;
     bool hud_dragging_ = false;
+    bool hud_drag_moved_ = false;
     int drag_start_x_ = 0;
     int drag_start_y_ = 0;
     int drag_win_x_ = 0;

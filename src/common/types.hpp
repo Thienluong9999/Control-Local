@@ -204,8 +204,13 @@ struct ProcessInfo {
 
 struct TelemetrySnapshot {
     int64_t timestamp_ms = 0;
+    std::string cpu_name;
+    uint32_t cpu_physical_cores = 0;
+    uint32_t cpu_logical_cores = 0;
     double cpu_pct = 0.0;
     double cpu_mhz = 0.0;
+    double cpu_temp_c = 0.0;
+    bool cpu_temp_available = false;
     double ram_used_gb = 0.0;
     double ram_total_gb = 16.0;
     double ram_free_gb = 0.0;
@@ -216,6 +221,7 @@ struct TelemetrySnapshot {
     bool ram_dual_channel_ok = true;
     double igpu_util_pct = 0.0;
     bool nvml_available = false;
+    std::string gpu_name;
     double rtx_temp_c = 0.0;
     double rtx_gpu_util_pct = 0.0;
     double rtx_mem_util_pct = 0.0;
@@ -232,6 +238,7 @@ struct TelemetrySnapshot {
     int fg_app_class = 0;
     bool is_fullscreen = false;
     bool is_exclusive_fullscreen = false;
+    bool has_battery = true;
     bool on_battery = false;
     int battery_pct = 100;
     std::vector<DiskUsage> disks;
@@ -366,6 +373,9 @@ struct RulesConfig {
     int poll_interval_normal_ms = 1000;
     int poll_interval_shed_ms = 5000;
     bool hud_auto_hide_fullscreen = true;
+    std::string hud_dock_edge = "top";
+    int hud_pos_x = -1;
+    int hud_pos_y = -1;
 };
 
 struct MlStats {
@@ -486,8 +496,13 @@ inline void from_json(const nlohmann::json& j, ProcessInfo& p) {
 inline void to_json(nlohmann::json& j, const TelemetrySnapshot& t) {
     j = nlohmann::json{
         {"timestamp_ms", t.timestamp_ms},
+        {"cpu_name", t.cpu_name},
+        {"cpu_physical_cores", t.cpu_physical_cores},
+        {"cpu_logical_cores", t.cpu_logical_cores},
         {"cpu_pct", t.cpu_pct},
         {"cpu_mhz", t.cpu_mhz},
+        {"cpu_temp_c", t.cpu_temp_c},
+        {"cpu_temp_available", t.cpu_temp_available},
         {"ram_used_gb", t.ram_used_gb},
         {"ram_total_gb", t.ram_total_gb},
         {"ram_free_gb", t.ram_free_gb},
@@ -498,6 +513,7 @@ inline void to_json(nlohmann::json& j, const TelemetrySnapshot& t) {
         {"ram_dual_channel_ok", t.ram_dual_channel_ok},
         {"igpu_util_pct", t.igpu_util_pct},
         {"nvml_available", t.nvml_available},
+        {"gpu_name", t.gpu_name},
         {"rtx_temp_c", t.rtx_temp_c},
         {"rtx_gpu_util_pct", t.rtx_gpu_util_pct},
         {"rtx_mem_util_pct", t.rtx_mem_util_pct},
@@ -514,6 +530,7 @@ inline void to_json(nlohmann::json& j, const TelemetrySnapshot& t) {
         {"fg_app_class", t.fg_app_class},
         {"is_fullscreen", t.is_fullscreen},
         {"is_exclusive_fullscreen", t.is_exclusive_fullscreen},
+        {"has_battery", t.has_battery},
         {"on_battery", t.on_battery},
         {"battery_pct", t.battery_pct},
         {"disks", t.disks},
@@ -529,8 +546,13 @@ inline void to_json(nlohmann::json& j, const TelemetrySnapshot& t) {
 }
 inline void from_json(const nlohmann::json& j, TelemetrySnapshot& t) {
     json_get_opt(j, "timestamp_ms", t.timestamp_ms);
+    json_get_opt(j, "cpu_name", t.cpu_name);
+    json_get_opt(j, "cpu_physical_cores", t.cpu_physical_cores);
+    json_get_opt(j, "cpu_logical_cores", t.cpu_logical_cores);
     json_get_opt(j, "cpu_pct", t.cpu_pct);
     json_get_opt(j, "cpu_mhz", t.cpu_mhz);
+    json_get_opt(j, "cpu_temp_c", t.cpu_temp_c);
+    json_get_opt(j, "cpu_temp_available", t.cpu_temp_available);
     json_get_opt(j, "ram_used_gb", t.ram_used_gb);
     json_get_opt(j, "ram_total_gb", t.ram_total_gb);
     json_get_opt(j, "ram_free_gb", t.ram_free_gb);
@@ -541,6 +563,7 @@ inline void from_json(const nlohmann::json& j, TelemetrySnapshot& t) {
     json_get_opt(j, "ram_dual_channel_ok", t.ram_dual_channel_ok);
     json_get_opt(j, "igpu_util_pct", t.igpu_util_pct);
     json_get_opt(j, "nvml_available", t.nvml_available);
+    json_get_opt(j, "gpu_name", t.gpu_name);
     json_get_opt(j, "rtx_temp_c", t.rtx_temp_c);
     json_get_opt(j, "rtx_gpu_util_pct", t.rtx_gpu_util_pct);
     json_get_opt(j, "rtx_mem_util_pct", t.rtx_mem_util_pct);
@@ -557,6 +580,7 @@ inline void from_json(const nlohmann::json& j, TelemetrySnapshot& t) {
     json_get_opt(j, "fg_app_class", t.fg_app_class);
     json_get_opt(j, "is_fullscreen", t.is_fullscreen);
     json_get_opt(j, "is_exclusive_fullscreen", t.is_exclusive_fullscreen);
+    json_get_opt(j, "has_battery", t.has_battery);
     json_get_opt(j, "on_battery", t.on_battery);
     json_get_opt(j, "battery_pct", t.battery_pct);
     json_get_opt(j, "disks", t.disks);
@@ -796,7 +820,10 @@ inline void to_json(nlohmann::json& j, const RulesConfig& r) {
         {"proposal_timeout_sec", r.proposal_timeout_sec},
         {"poll_interval_normal_ms", r.poll_interval_normal_ms},
         {"poll_interval_shed_ms", r.poll_interval_shed_ms},
-        {"hud_auto_hide_fullscreen", r.hud_auto_hide_fullscreen}
+        {"hud_auto_hide_fullscreen", r.hud_auto_hide_fullscreen},
+        {"hud_dock_edge", r.hud_dock_edge},
+        {"hud_pos_x", r.hud_pos_x},
+        {"hud_pos_y", r.hud_pos_y}
     };
 }
 inline void from_json(const nlohmann::json& j, RulesConfig& r) {
@@ -822,6 +849,9 @@ inline void from_json(const nlohmann::json& j, RulesConfig& r) {
     json_get_opt(j, "poll_interval_normal_ms", r.poll_interval_normal_ms);
     json_get_opt(j, "poll_interval_shed_ms", r.poll_interval_shed_ms);
     json_get_opt(j, "hud_auto_hide_fullscreen", r.hud_auto_hide_fullscreen);
+    json_get_opt(j, "hud_dock_edge", r.hud_dock_edge);
+    json_get_opt(j, "hud_pos_x", r.hud_pos_x);
+    json_get_opt(j, "hud_pos_y", r.hud_pos_y);
 }
 
 inline void to_json(nlohmann::json& j, const MlStats& s) {

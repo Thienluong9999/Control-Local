@@ -42,12 +42,23 @@ flowchart TB
     ALLOW -.->|"elevated_res.json / elevated_scan_out.json"| REG
 ```
 
-### Privilege Guarantees
+### Privilege & DPI Guarantees
 | Runtime Role (`ControlLocal.exe`) | Privilege | Lifetime | Storage Access |
 |---|---|---|---|
 | Default / `--daemon` | Standard User | Persistent (background) | User-mode read + `origin == "user"` only delete via `SafetyGuard` |
 | `--ui` | Standard User | On-demand (closes cleanly) | None directly (IPC client only) |
 | `--elevated --from-task` | Highest (1-time Scheduled Task) | Runs 1 command & exits | **Strictly READ-ONLY** (`GENERIC_READ` + `FSCTL_ENUM_USN_DATA`, zero user-file deletion APIs; only consumes its own `data/elevated_req.json` nonce file) |
+
+`src/main_app.cpp` enables **Per-Monitor DPI Awareness v2** (`SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)`, dynamically resolved from `user32.dll`) so both the Mini Hardware Bar and the Dashboard scale sharply across mixed-DPI displays.
+
+### User-Mode Telemetry & Cross-PC Edge Cases (`src/daemon/`)
+- **CPU Metadata & Boost Clock:** Reads `ProcessorNameString` and base `~MHz` once at startup from `HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0`, plus physical/logical core counts via `GetLogicalProcessorInformationEx` / `GetSystemInfo`. Computes real-time boost clock (`base_cpu_mhz * (% Processor Performance / 100)`) via PDH `\Processor Information(_Total)\% Processor Performance` (fallback to `CallNtPowerInformation`).
+- **User-Mode CPU Temperature:** Queries PDH `\Thermal Zone Information(*)\High Precision Temperature` (fallback to `\Temperature`) inside the existing shared PDH query (~0.05 ms/s, zero Ring-0 driver). Filters readings to `15.0..115.0°C` and sets `cpu_temp_available = false` (`N/A`) on desktop motherboards that omit ACPI thermal zones.
+- **Intel & AMD iGPU Telemetry:** `query_igpu_luid_tokens()` collects DXGI hardware adapter LUIDs where `VendorId != 0x10DE` (skipping software adapters), covering both Intel and AMD Radeon integrated GPUs.
+- **Dynamic Fixed Drives & Desktop AC Detection:** Discovers fixed drives dynamically via `GetLogicalDriveStringsW` + `GetDriveTypeW == DRIVE_FIXED` (capped at 8). Detects battery-less desktops via `BatteryFlag & 128` (`has_battery = false`).
+- **GPU Name Caching:** `nvmlDeviceGetName` is resolved once during NVML initialization and cached for `snap.gpu_name`.
+- **Sleep / Hibernate Wake Clamp:** `main_daemon.cpp` clamps per-tick `elapsed_mins <= 0.25` in `telemetry_loop()` so waking from sleep never inflates `AppProfiler` active time.
+- **Mini Bar Persistence & Fullscreen Auto-Hide:** `RulesConfig` persists `hud_dock_edge` (`"top"|"bottom"|"left"|"right"`), `hud_pos_x`, and `hud_pos_y` in gitignored `config/rules.local.json`. `TrayAndHud` handles 4-edge auto-rotation (horizontal ↔ vertical), `WM_DISPLAYCHANGE` / `WM_DPICHANGED` re-clamping, and auto-hide for both Exclusive and Borderless Fullscreen (`is_exclusive_fullscreen || is_fullscreen`).
 
 ---
 

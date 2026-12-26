@@ -89,6 +89,7 @@ struct UiSnapshotData {
     StorageScanStatus storage_status;
 
     HistoryRing cpu_hist;
+    HistoryRing cpu_temp_hist;
     HistoryRing ram_hist;
     HistoryRing rtx_temp_hist;
     HistoryRing rtx_power_hist;
@@ -124,6 +125,12 @@ inline ImVec4 ram_color(double used_gb, const RulesConfig& rules) {
     if (used_gb < warn) return colors::Green;
     if (used_gb < crit) return colors::Yellow;
     return colors::Red;
+}
+
+inline ImVec4 cpu_temp_color(double c) {
+    if (c >= 85.0) return colors::Red;
+    if (c >= 75.0) return colors::Yellow;
+    return colors::Cyan;
 }
 
 inline const char* gpu_pref_label(int pref) {
@@ -265,6 +272,7 @@ private:
             if (auto it = d.find("telemetry"); it != d.end() && it->is_object()) {
                 it->get_to(data_.telemetry);
                 data_.cpu_hist.push(static_cast<float>(data_.telemetry.cpu_pct));
+                data_.cpu_temp_hist.push(static_cast<float>(data_.telemetry.cpu_temp_c));
                 data_.ram_hist.push(static_cast<float>(data_.telemetry.ram_used_gb));
                 data_.rtx_temp_hist.push(static_cast<float>(data_.telemetry.rtx_temp_c));
                 data_.rtx_power_hist.push(static_cast<float>(data_.telemetry.rtx_power_w));

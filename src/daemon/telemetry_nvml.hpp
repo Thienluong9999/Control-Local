@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <unordered_map>
 
 #include "common/types.hpp"
@@ -22,6 +23,7 @@ public:
 private:
     void* dll_ = nullptr;
     void* device_ = nullptr;
+    std::string gpu_name_;
     bool initialized_ = false;
 };
 

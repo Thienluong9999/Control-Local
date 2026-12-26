@@ -239,8 +239,31 @@ void apply_slate_theme() {
     c[ImGuiCol_PlotHistogram]    = cl::ui::colors::Green;
 }
 
+float g_ui_dpi_scale = 1.0f;
+
+float query_ui_dpi_scale(HWND hwnd) {
+    using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+    static GetDpiForWindowFn fn = []() -> GetDpiForWindowFn {
+        HMODULE u32 = GetModuleHandleW(L"user32.dll");
+        return u32 ? reinterpret_cast<GetDpiForWindowFn>(
+                         reinterpret_cast<void*>(GetProcAddress(u32, "GetDpiForWindow")))
+                   : nullptr;
+    }();
+    UINT dpi = (fn && hwnd) ? fn(hwnd) : 0;
+    if (dpi == 0) {
+        HDC hdc = GetDC(hwnd);
+        if (hdc) {
+            dpi = static_cast<UINT>(GetDeviceCaps(hdc, LOGPIXELSX));
+            ReleaseDC(hwnd, hdc);
+        }
+    }
+    if (dpi == 0) dpi = 96;
+    return std::clamp(static_cast<float>(dpi) / 96.0f, 1.0f, 2.25f);
+}
+
 void render_header_bar(cl::ui::UiState& state, const cl::ui::UiSnapshotData& snap) {
-    ImGui::BeginChild("HeaderBar", ImVec2(0.0f, 46.0f), ImGuiChildFlags_Borders,
+    const float sc = g_ui_dpi_scale;
+    ImGui::BeginChild("HeaderBar", ImVec2(0.0f, 46.0f * sc), ImGuiChildFlags_Borders,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
     struct ModeButtonDef {
@@ -274,7 +297,7 @@ void render_header_bar(cl::ui::UiState& state, const cl::ui::UiSnapshotData& sna
         ImGui::PushStyleColor(ImGuiCol_Text, txt);
         ImGui::PushStyleColor(ImGuiCol_Border, active ? mb.active_border : cl::ui::colors::Border);
         ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, active ? 1.5f : 1.0f);
-        if (ImGui::Button(cl::mode_display_name(mb.mode), ImVec2(mb.width, 26.0f))) {
+        if (ImGui::Button(cl::mode_display_name(mb.mode), ImVec2(mb.width * sc, 26.0f * sc))) {
             state.enqueue("set_mode", {{"mode", mb.wire}}, "set_mode");
         }
         ImGui::PopStyleVar();
@@ -282,8 +305,8 @@ void render_header_bar(cl::ui::UiState& state, const cl::ui::UiSnapshotData& sna
     }
     ImGui::PopStyleVar();
 
-    ImGui::SameLine(0.0f, 14.0f);
-    if (ImGui::Button("Trim RAM", ImVec2(88.0f, 26.0f))) {
+    ImGui::SameLine(0.0f, 14.0f * sc);
+    if (ImGui::Button("Trim RAM", ImVec2(88.0f * sc, 26.0f * sc))) {
         state.enqueue_action("memory", "trim_background_apps", "", nlohmann::json::object(), "Header Trim RAM");
     }
 
@@ -291,18 +314,18 @@ void render_header_bar(cl::ui::UiState& state, const cl::ui::UiSnapshotData& sna
     ImGui::BeginDisabled(!snap.telemetry.ai_running);
     ImGui::PushStyleColor(ImGuiCol_Button,
                           snap.telemetry.ai_running ? ImVec4(0.68f, 0.20f, 0.22f, 1.0f) : ImVec4(0.32f, 0.16f, 0.18f, 1.0f));
-    if (ImGui::Button("Stop AI", ImVec2(76.0f, 26.0f))) {
+    if (ImGui::Button("Stop AI", ImVec2(76.0f * sc, 26.0f * sc))) {
         state.enqueue_action("local_ai", "stop_ai", "", nlohmann::json::object(), "Header Stop AI");
     }
     ImGui::PopStyleColor();
     ImGui::EndDisabled();
 
     ImGui::SameLine();
-    if (ImGui::Button(snap.hud_visible ? "Ẩn Mini Bar" : "Mini Bar", ImVec2(98.0f, 26.0f))) {
+    if (ImGui::Button(snap.hud_visible ? "Ẩn Mini Bar" : "Mini Bar", ImVec2(98.0f * sc, 26.0f * sc))) {
         state.enqueue("toggle_hud", nlohmann::json::object(), "toggle_hud");
     }
 
-    float right_x = ImGui::GetWindowWidth() - 180.0f;
+    float right_x = ImGui::GetWindowWidth() - 180.0f * sc;
     if (right_x > ImGui::GetCursorPosX() + 12.0f) {
         ImGui::SameLine(right_x);
     } else {
@@ -328,9 +351,10 @@ void render_pending_approval_banner(cl::ui::UiState& state,
     int64_t now = cl::ui::ui_now_ms();
     int64_t remain_sec = (p.expires_ms > now) ? (p.expires_ms - now) / 1000 : 0;
 
+    const float sc = g_ui_dpi_scale;
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.28f, 0.22f, 0.08f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_Border, cl::ui::colors::Yellow);
-    ImGui::BeginChild("ApprovalAlertBanner", ImVec2(0.0f, 44.0f), ImGuiChildFlags_Borders,
+    ImGui::BeginChild("ApprovalAlertBanner", ImVec2(0.0f, 44.0f * sc), ImGuiChildFlags_Borders,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
     ImGui::AlignTextToFramePadding();
@@ -355,7 +379,7 @@ void render_pending_approval_banner(cl::ui::UiState& state,
         ImGui::TextDisabled("— %s", reason.c_str());
     }
 
-    float btn_block_w = 278.0f;
+    float btn_block_w = 278.0f * sc;
     float right_x = ImGui::GetWindowWidth() - btn_block_w;
     if (right_x > ImGui::GetCursorPosX() + 10.0f) {
         ImGui::SameLine(right_x);
@@ -386,11 +410,12 @@ void render_pending_approval_banner(cl::ui::UiState& state,
 }
 
 void render_sidebar(int& active_tab, size_t pending_count) {
-    ImGui::BeginChild("Sidebar", ImVec2(205.0f, -30.0f), ImGuiChildFlags_Borders);
+    const float sc = g_ui_dpi_scale;
+    ImGui::BeginChild("Sidebar", ImVec2(205.0f * sc, -30.0f * sc), ImGuiChildFlags_Borders);
     ImGui::PushStyleColor(ImGuiCol_Text, cl::ui::colors::Cyan);
     ImGui::TextUnformatted("  CONTROL LOCAL");
     ImGui::PopStyleColor();
-    ImGui::TextDisabled("  v1.1 | User-mode");
+    ImGui::TextDisabled("  v1.2 | User-mode");
     ImGui::Separator();
     ImGui::Spacing();
 
@@ -402,14 +427,14 @@ void render_sidebar(int& active_tab, size_t pending_count) {
     };
 
     for (int i = 0; i < 4; ++i) {
-        if (ImGui::Selectable(kMainLabels[i], active_tab == i, 0, ImVec2(0.0f, 36.0f))) {
+        if (ImGui::Selectable(kMainLabels[i], active_tab == i, 0, ImVec2(0.0f, 36.0f * sc))) {
             active_tab = i;
         }
     }
 
     // Push Settings & Audit Log item to the bottom of the sidebar
-    float target_y = ImGui::GetWindowHeight() - 56.0f;
-    if (target_y > ImGui::GetCursorPosY() + 12.0f) {
+    float target_y = ImGui::GetWindowHeight() - 56.0f * sc;
+    if (target_y > ImGui::GetCursorPosY() + 12.0f * sc) {
         ImGui::SetCursorPosY(target_y);
     }
     ImGui::Separator();
@@ -423,7 +448,7 @@ void render_sidebar(int& active_tab, size_t pending_count) {
     if (highlight) {
         ImGui::PushStyleColor(ImGuiCol_Text, cl::ui::colors::Yellow);
     }
-    if (ImGui::Selectable(settings_label.c_str(), settings_selected, 0, ImVec2(0.0f, 34.0f))) {
+    if (ImGui::Selectable(settings_label.c_str(), settings_selected, 0, ImVec2(0.0f, 34.0f * sc))) {
         active_tab = 4;
     }
     if (highlight) {
@@ -434,7 +459,7 @@ void render_sidebar(int& active_tab, size_t pending_count) {
 }
 
 void render_status_bar(cl::ui::UiState& state, const cl::ui::UiSnapshotData& snap) {
-    ImGui::BeginChild("StatusBar", ImVec2(0.0f, 26.0f), ImGuiChildFlags_None,
+    ImGui::BeginChild("StatusBar", ImVec2(0.0f, 26.0f * g_ui_dpi_scale), ImGuiChildFlags_None,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     auto toast = state.get_toast();
     if (!toast.text.empty() && cl::ui::ui_now_ms() < toast.expire_ms) {
@@ -442,12 +467,23 @@ void render_status_bar(cl::ui::UiState& state, const cl::ui::UiSnapshotData& sna
     } else if (!snap.connected) {
         cl::ui::draw_badge("Đang thử kết nối lại \\\\.\\pipe\\ControlLocalIPC ...", cl::ui::colors::Red);
     } else {
-        ImGui::TextDisabled("RAM: %.2f / %.2f GB | dGPU: %.0f°C %.0f / %.0f MB | ML: %s (%.2f ms)",
-                            snap.telemetry.ram_used_gb, snap.telemetry.ram_total_gb,
-                            snap.telemetry.rtx_temp_c, snap.telemetry.rtx_vram_used_mb,
-                            snap.telemetry.rtx_vram_total_mb,
-                            cl::to_string(snap.ml_decision.predicted_class).c_str(),
-                            snap.ml_decision.inference_ms);
+        if (snap.telemetry.cpu_temp_available) {
+            ImGui::TextDisabled("CPU: %.0f%% %.0f°C | RAM: %.2f / %.2f GB | dGPU: %.0f°C %.0f / %.0f MB | ML: %s (%.2f ms)",
+                                snap.telemetry.cpu_pct, snap.telemetry.cpu_temp_c,
+                                snap.telemetry.ram_used_gb, snap.telemetry.ram_total_gb,
+                                snap.telemetry.rtx_temp_c, snap.telemetry.rtx_vram_used_mb,
+                                snap.telemetry.rtx_vram_total_mb,
+                                cl::to_string(snap.ml_decision.predicted_class).c_str(),
+                                snap.ml_decision.inference_ms);
+        } else {
+            ImGui::TextDisabled("CPU: %.0f%% | RAM: %.2f / %.2f GB | dGPU: %.0f°C %.0f / %.0f MB | ML: %s (%.2f ms)",
+                                snap.telemetry.cpu_pct,
+                                snap.telemetry.ram_used_gb, snap.telemetry.ram_total_gb,
+                                snap.telemetry.rtx_temp_c, snap.telemetry.rtx_vram_used_mb,
+                                snap.telemetry.rtx_vram_total_mb,
+                                cl::to_string(snap.ml_decision.predicted_class).c_str(),
+                                snap.ml_decision.inference_ms);
+        }
     }
     ImGui::EndChild();
 }
@@ -507,6 +543,22 @@ int cl::run_ui_main(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
         return 1;
     }
 
+    g_ui_dpi_scale = query_ui_dpi_scale(hwnd);
+    {
+        HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        int win_w = static_cast<int>(1280.0f * g_ui_dpi_scale);
+        int win_h = static_cast<int>(780.0f * g_ui_dpi_scale);
+        if (GetMonitorInfoW(mon, &mi)) {
+            int max_w = static_cast<int>(mi.rcWork.right - mi.rcWork.left) - 40;
+            int max_h = static_cast<int>(mi.rcWork.bottom - mi.rcWork.top) - 40;
+            if (max_w > 640) win_w = (std::min)(win_w, max_w);
+            if (max_h > 480) win_h = (std::min)(win_h, max_h);
+        }
+        SetWindowPos(hwnd, nullptr, 0, 0, win_w, win_h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
     ShowWindow(hwnd, nCmdShow ? nCmdShow : SW_SHOWDEFAULT);
     UpdateWindow(hwnd);
 
@@ -517,12 +569,15 @@ int cl::run_ui_main(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
     io.IniFilename = nullptr;
 
     ImFont* font = io.Fonts->AddFontFromFileTTF(
-        "C:\\Windows\\Fonts\\segoeui.ttf", 16.5f, nullptr, io.Fonts->GetGlyphRangesVietnamese());
+        "C:\\Windows\\Fonts\\segoeui.ttf", 16.5f * g_ui_dpi_scale, nullptr, io.Fonts->GetGlyphRangesVietnamese());
     if (!font) {
         io.Fonts->AddFontDefault();
     }
 
     apply_slate_theme();
+    if (g_ui_dpi_scale > 1.01f) {
+        ImGui::GetStyle().ScaleAllSizes(g_ui_dpi_scale);
+    }
 
     ImGui_ImplWin32_Init(hwnd);
     ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
@@ -574,7 +629,7 @@ int cl::run_ui_main(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
 
         if (!snap.connected) {
             ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.32f, 0.12f, 0.12f, 1.0f));
-            ImGui::BeginChild("OfflineBanner", ImVec2(0.0f, 34.0f), ImGuiChildFlags_Borders,
+            ImGui::BeginChild("OfflineBanner", ImVec2(0.0f, 34.0f * g_ui_dpi_scale), ImGuiChildFlags_Borders,
                               ImGuiWindowFlags_NoScrollbar);
             cl::ui::draw_badge("Chưa kết nối được dịch vụ nền ControlLocal.exe. Hãy đảm bảo ControlLocal.exe đang chạy.",
                                ImVec4(1.0f, 0.85f, 0.85f, 1.0f));
@@ -588,7 +643,7 @@ int cl::run_ui_main(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
         ImGui::SameLine();
 
         ui_state.set_storage_tab_active(active_tab == 3);
-        ImGui::BeginChild("MainContent", ImVec2(0.0f, -30.0f), ImGuiChildFlags_Borders);
+        ImGui::BeginChild("MainContent", ImVec2(0.0f, -30.0f * g_ui_dpi_scale), ImGuiChildFlags_Borders);
         switch (active_tab) {
             case 0: cl::ui::render_panel_monitor(ui_state, snap); break;
             case 1: cl::ui::render_panel_apps(ui_state, snap); break;

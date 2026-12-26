@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <string>
 
 namespace cl {
@@ -77,12 +78,162 @@ bool query_transparency_enabled() {
     return st == ERROR_SUCCESS ? (val != 0) : true;
 }
 
+std::string collapse_spaces_and_trim(std::string s) {
+    std::string out;
+    out.reserve(s.size());
+    bool prev_space = true;
+    for (unsigned char ch : s) {
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            if (!prev_space) {
+                out.push_back(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push_back(static_cast<char>(ch));
+            prev_space = false;
+        }
+    }
+    if (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+void query_cpu_registry_info(std::string& out_name, double& out_base_mhz) {
+    out_name.clear();
+    out_base_mhz = 0.0;
+    HKEY hkey = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+                      0, KEY_READ, &hkey) != ERROR_SUCCESS) {
+        return;
+    }
+    wchar_t name_buf[256]{};
+    DWORD name_sz = sizeof(name_buf) - sizeof(wchar_t);
+    DWORD type = 0;
+    if (RegQueryValueExW(hkey, L"ProcessorNameString", nullptr, &type,
+                         reinterpret_cast<BYTE*>(name_buf), &name_sz) == ERROR_SUCCESS &&
+        (type == REG_SZ || type == REG_EXPAND_SZ)) {
+        out_name = collapse_spaces_and_trim(win::wide_to_utf8(name_buf));
+    }
+    DWORD mhz = 0;
+    DWORD mhz_sz = sizeof(mhz);
+    type = 0;
+    if (RegQueryValueExW(hkey, L"~MHz", nullptr, &type,
+                         reinterpret_cast<BYTE*>(&mhz), &mhz_sz) == ERROR_SUCCESS &&
+        type == REG_DWORD) {
+        out_base_mhz = static_cast<double>(mhz);
+    }
+    RegCloseKey(hkey);
+}
+
+uint32_t query_physical_core_count() {
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (len == 0) return 0;
+    std::vector<uint8_t> buf(len);
+    if (!GetLogicalProcessorInformationEx(
+            RelationProcessorCore,
+            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
+            &len)) {
+        return 0;
+    }
+    uint32_t cores = 0;
+    DWORD offset = 0;
+    while (offset < len) {
+        auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + offset);
+        if (info->Size == 0) break;
+        if (info->Relationship == RelationProcessorCore) ++cores;
+        offset += info->Size;
+    }
+    return cores;
+}
+
+bool is_pdh_status_valid(DWORD cstatus) {
+    return cstatus == PDH_CSTATUS_VALID_DATA || cstatus == PDH_CSTATUS_NEW_DATA;
+}
+
+bool read_thermal_counter(void* counter_ptr, bool high_precision, double& out_temp_c) {
+    if (!counter_ptr) return false;
+    auto c = static_cast<PDH_HCOUNTER>(counter_ptr);
+    DWORD buf_size = 0;
+    DWORD item_count = 0;
+    PDH_STATUS st = PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &buf_size, &item_count, nullptr);
+    if (st != PDH_MORE_DATA || buf_size == 0) return false;
+
+    std::vector<uint8_t> raw(buf_size);
+    auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(raw.data());
+    if (PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &buf_size, &item_count, items) != ERROR_SUCCESS) {
+        return false;
+    }
+
+    bool found_pref = false;
+    double best_pref = 0.0;
+    bool found_any = false;
+    double best_any = 0.0;
+
+    for (DWORD i = 0; i < item_count; ++i) {
+        if (!is_pdh_status_valid(items[i].FmtValue.CStatus)) continue;
+        double raw_val = items[i].FmtValue.doubleValue;
+        double temp_c = high_precision ? (raw_val / 10.0 - 273.15) : (raw_val - 273.15);
+        if (temp_c < 15.0 || temp_c > 115.0) continue;
+
+        if (!found_any || temp_c > best_any) {
+            found_any = true;
+            best_any = temp_c;
+        }
+        std::string name_low = items[i].szName ? win::to_lower_ascii(win::wide_to_utf8(items[i].szName)) : std::string();
+        if (name_low.find("cpu") != std::string::npos ||
+            name_low.find("pkg") != std::string::npos ||
+            name_low.find("tz") != std::string::npos) {
+            if (!found_pref || temp_c > best_pref) {
+                found_pref = true;
+                best_pref = temp_c;
+            }
+        }
+    }
+
+    if (found_pref) {
+        out_temp_c = best_pref;
+        return true;
+    }
+    if (found_any) {
+        out_temp_c = best_any;
+        return true;
+    }
+    return false;
+}
+
+std::vector<std::wstring> query_igpu_luid_tokens() {
+    std::vector<std::wstring> tokens;
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) {
+        return tokens;
+    }
+    IDXGIAdapter1* adapter = nullptr;
+    for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) &&
+            (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 &&
+            desc.VendorId != 0x10DE) {
+            wchar_t buf[64]{};
+            swprintf_s(buf, L"luid_0x%08lX_0x%08lX",
+                       static_cast<unsigned long>(desc.AdapterLuid.HighPart),
+                       static_cast<unsigned long>(desc.AdapterLuid.LowPart));
+            tokens.emplace_back(win::utf8_to_wide(win::to_lower_ascii(win::wide_to_utf8(buf))));
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    return tokens;
+}
+
 } // namespace
 
 WinTelemetry::WinTelemetry() {
     SYSTEM_INFO si{};
     GetSystemInfo(&si);
     num_logical_cpus_ = si.dwNumberOfProcessors > 0 ? si.dwNumberOfProcessors : 12;
+    num_physical_cpus_ = query_physical_core_count();
+    query_cpu_registry_info(cpu_name_, base_cpu_mhz_);
 }
 
 WinTelemetry::~WinTelemetry() {
@@ -90,17 +241,43 @@ WinTelemetry::~WinTelemetry() {
         PdhCloseQuery(static_cast<PDH_HQUERY>(pdh_query_));
         pdh_query_ = nullptr;
         pdh_gpu_counter_ = nullptr;
+        pdh_cpu_perf_counter_ = nullptr;
+        pdh_thermal_hp_counter_ = nullptr;
+        pdh_thermal_counter_ = nullptr;
     }
 }
 
 bool WinTelemetry::init() {
+    igpu_luid_tokens_ = query_igpu_luid_tokens();
+
     PDH_HQUERY q = nullptr;
     if (PdhOpenQueryW(nullptr, 0, &q) == ERROR_SUCCESS && q) {
-        PDH_HCOUNTER c = nullptr;
-        if (PdhAddEnglishCounterW(q, L"\\GPU Engine(*)\\Utilization Percentage", 0, &c) == ERROR_SUCCESS) {
+        PDH_HCOUNTER c_gpu = nullptr;
+        PDH_HCOUNTER c_cpu_perf = nullptr;
+        PDH_HCOUNTER c_therm_hp = nullptr;
+        PDH_HCOUNTER c_therm = nullptr;
+        bool any_added = false;
+
+        if (PdhAddEnglishCounterW(q, L"\\GPU Engine(*)\\Utilization Percentage", 0, &c_gpu) == ERROR_SUCCESS) {
+            pdh_gpu_counter_ = c_gpu;
+            any_added = true;
+        }
+        if (PdhAddEnglishCounterW(q, L"\\Processor Information(_Total)\\% Processor Performance", 0, &c_cpu_perf) == ERROR_SUCCESS) {
+            pdh_cpu_perf_counter_ = c_cpu_perf;
+            any_added = true;
+        }
+        if (PdhAddEnglishCounterW(q, L"\\Thermal Zone Information(*)\\High Precision Temperature", 0, &c_therm_hp) == ERROR_SUCCESS) {
+            pdh_thermal_hp_counter_ = c_therm_hp;
+            any_added = true;
+        }
+        if (PdhAddEnglishCounterW(q, L"\\Thermal Zone Information(*)\\Temperature", 0, &c_therm) == ERROR_SUCCESS) {
+            pdh_thermal_counter_ = c_therm;
+            any_added = true;
+        }
+
+        if (any_added) {
             PdhCollectQueryData(q);
             pdh_query_ = q;
-            pdh_gpu_counter_ = c;
         } else {
             PdhCloseQuery(q);
         }
@@ -133,45 +310,42 @@ double WinTelemetry::sample_cpu_pct() {
     return std::clamp((busy / static_cast<double>(total)) * 100.0, 0.0, 100.0);
 }
 
-double WinTelemetry::sample_cpu_mhz() {
+double WinTelemetry::sample_cpu_mhz(bool pdh_ok) {
+    if (pdh_ok && pdh_cpu_perf_counter_ && base_cpu_mhz_ > 100.0) {
+        auto c = static_cast<PDH_HCOUNTER>(pdh_cpu_perf_counter_);
+        PDH_FMT_COUNTERVALUE val{};
+        if (PdhGetFormattedCounterValue(c, PDH_FMT_DOUBLE, nullptr, &val) == ERROR_SUCCESS &&
+            is_pdh_status_valid(val.CStatus) &&
+            val.doubleValue > 1.0 && val.doubleValue < 1000.0) {
+            return base_cpu_mhz_ * (val.doubleValue / 100.0);
+        }
+    }
+
     std::vector<ProcessorPowerInfo> infos(num_logical_cpus_);
     LONG st = CallNtPowerInformation(ProcessorInformation, nullptr, 0,
                                      infos.data(), static_cast<ULONG>(infos.size() * sizeof(ProcessorPowerInfo)));
-    if (st != 0 || infos.empty()) return 0.0;
+    if (st != 0 || infos.empty()) return base_cpu_mhz_;
     double sum = 0.0;
     for (const auto& info : infos) sum += static_cast<double>(info.CurrentMhz);
     return sum / static_cast<double>(infos.size());
 }
 
-std::vector<std::wstring> query_intel_luid_tokens() {
-    std::vector<std::wstring> tokens;
-    IDXGIFactory1* factory = nullptr;
-    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) {
-        return tokens;
+void WinTelemetry::sample_cpu_temp(TelemetrySnapshot& snap, bool pdh_ok) {
+    snap.cpu_temp_available = false;
+    snap.cpu_temp_c = 0.0;
+    if (!pdh_ok) return;
+
+    double best = 0.0;
+    if (read_thermal_counter(pdh_thermal_hp_counter_, true, best) ||
+        read_thermal_counter(pdh_thermal_counter_, false, best)) {
+        snap.cpu_temp_available = true;
+        snap.cpu_temp_c = best;
     }
-    IDXGIAdapter1* adapter = nullptr;
-    for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
-        DXGI_ADAPTER_DESC1 desc{};
-        if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == 0x8086) {
-            wchar_t buf[64]{};
-            swprintf_s(buf, L"luid_0x%08lX_0x%08lX",
-                       static_cast<unsigned long>(desc.AdapterLuid.HighPart),
-                       static_cast<unsigned long>(desc.AdapterLuid.LowPart));
-            tokens.emplace_back(win::utf8_to_wide(win::to_lower_ascii(win::wide_to_utf8(buf))));
-        }
-        adapter->Release();
-    }
-    factory->Release();
-    return tokens;
 }
 
-double WinTelemetry::sample_igpu_pct() {
-    if (!pdh_query_ || !pdh_gpu_counter_) return 0.0;
-    auto q = static_cast<PDH_HQUERY>(pdh_query_);
+double WinTelemetry::sample_igpu_pct(bool pdh_ok) {
+    if (!pdh_ok || !pdh_gpu_counter_ || igpu_luid_tokens_.empty()) return 0.0;
     auto c = static_cast<PDH_HCOUNTER>(pdh_gpu_counter_);
-    if (PdhCollectQueryData(q) != ERROR_SUCCESS) return 0.0;
-
-    static const std::vector<std::wstring> kIntelLuids = query_intel_luid_tokens();
 
     DWORD buf_size = 0;
     DWORD item_count = 0;
@@ -186,20 +360,18 @@ double WinTelemetry::sample_igpu_pct() {
 
     double sum_3d = 0.0;
     for (DWORD i = 0; i < item_count; ++i) {
-        if (items[i].FmtValue.CStatus != ERROR_SUCCESS) continue;
+        if (!is_pdh_status_valid(items[i].FmtValue.CStatus)) continue;
         std::wstring_view raw_name = items[i].szName ? items[i].szName : L"";
         if (raw_name.find(L"engtype_3D") == std::wstring_view::npos) continue;
-        if (!kIntelLuids.empty()) {
-            std::wstring name_low = win::utf8_to_wide(win::to_lower_ascii(win::wide_to_utf8(raw_name)));
-            bool match_intel = false;
-            for (const auto& tok : kIntelLuids) {
-                if (name_low.find(tok) != std::wstring::npos) {
-                    match_intel = true;
-                    break;
-                }
+        std::wstring name_low = win::utf8_to_wide(win::to_lower_ascii(win::wide_to_utf8(raw_name)));
+        bool match_igpu = false;
+        for (const auto& tok : igpu_luid_tokens_) {
+            if (name_low.find(tok) != std::wstring::npos) {
+                match_igpu = true;
+                break;
             }
-            if (!match_intel) continue;
         }
+        if (!match_igpu) continue;
         sum_3d += std::max(0.0, items[i].FmtValue.doubleValue);
     }
     return std::clamp(sum_3d, 0.0, 100.0);
@@ -294,17 +466,26 @@ void WinTelemetry::sample_power_and_disks(TelemetrySnapshot& snap) {
         last_slow_poll_ms_ = now;
         SYSTEM_POWER_STATUS sps{};
         if (GetSystemPowerStatus(&sps)) {
-            cached_on_battery_ = (sps.ACLineStatus == 0);
-            cached_battery_pct_ = (sps.BatteryLifePercent <= 100) ? static_cast<int>(sps.BatteryLifePercent) : 100;
+            cached_has_battery_ = ((sps.BatteryFlag & 128) == 0) && (sps.BatteryLifePercent <= 100);
+            if (!cached_has_battery_) {
+                cached_on_battery_ = false;
+                cached_battery_pct_ = 100;
+            } else {
+                cached_on_battery_ = (sps.ACLineStatus == 0);
+                cached_battery_pct_ = static_cast<int>(sps.BatteryLifePercent);
+            }
         }
         cached_disks_.clear();
         constexpr double kGb = 1024.0 * 1024.0 * 1024.0;
-        for (wchar_t drv : {L'C', L'D', L'E'}) {
-            wchar_t root[4] = {drv, L':', L'\\', L'\0'};
+        wchar_t drives_buf[512]{};
+        DWORD dlen = GetLogicalDriveStringsW(static_cast<DWORD>(std::size(drives_buf) - 1), drives_buf);
+        for (const wchar_t* p = drives_buf; dlen > 0 && *p != L'\0' && cached_disks_.size() < 8; p += std::wcslen(p) + 1) {
+            if (GetDriveTypeW(p) != DRIVE_FIXED) continue;
             ULARGE_INTEGER free_avail{}, total_bytes{}, total_free{};
-            if (GetDiskFreeSpaceExW(root, &free_avail, &total_bytes, &total_free)) {
+            if (GetDiskFreeSpaceExW(p, &free_avail, &total_bytes, &total_free)) {
                 DiskUsage du;
-                du.drive = std::string(1, static_cast<char>(drv)) + ":";
+                std::string root_utf8 = win::wide_to_utf8(p);
+                du.drive = (root_utf8.size() >= 2 && root_utf8[1] == ':') ? root_utf8.substr(0, 2) : root_utf8;
                 du.free_gb = static_cast<double>(free_avail.QuadPart) / kGb;
                 du.total_gb = static_cast<double>(total_bytes.QuadPart) / kGb;
                 cached_disks_.push_back(std::move(du));
@@ -313,6 +494,7 @@ void WinTelemetry::sample_power_and_disks(TelemetrySnapshot& snap) {
         cached_power_plan_ = query_active_plan_name();
         cached_transparency_ = query_transparency_enabled();
     }
+    snap.has_battery = cached_has_battery_;
     snap.on_battery = cached_on_battery_;
     snap.battery_pct = cached_battery_pct_;
     snap.disks = cached_disks_;
@@ -324,9 +506,19 @@ void WinTelemetry::sample_os_settings(TelemetrySnapshot&) {}
 
 void WinTelemetry::poll_system(TelemetrySnapshot& snap, double ram_warn_gb) {
     snap.timestamp_ms = win::now_epoch_ms();
+    snap.cpu_name = cpu_name_;
+    snap.cpu_physical_cores = num_physical_cpus_;
+    snap.cpu_logical_cores = num_logical_cpus_;
+
+    bool pdh_ok = false;
+    if (pdh_query_) {
+        pdh_ok = (PdhCollectQueryData(static_cast<PDH_HQUERY>(pdh_query_)) == ERROR_SUCCESS);
+    }
+
     snap.cpu_pct = sample_cpu_pct();
-    snap.cpu_mhz = sample_cpu_mhz();
-    snap.igpu_util_pct = sample_igpu_pct();
+    snap.cpu_mhz = sample_cpu_mhz(pdh_ok);
+    sample_cpu_temp(snap, pdh_ok);
+    snap.igpu_util_pct = sample_igpu_pct(pdh_ok);
     sample_memory(snap, ram_warn_gb);
     sample_foreground(snap);
     sample_power_and_disks(snap);

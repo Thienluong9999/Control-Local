@@ -300,8 +300,28 @@ struct DaemonApp {
             }
             set_mode(cur == OperatingMode::AiCoding ? OperatingMode::Auto : OperatingMode::AiCoding);
         };
+        tcb.on_hud_dock_changed = [this](const std::string& edge, int x, int y) {
+            RulesConfig updated;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                cfg.rules.hud_dock_edge = edge;
+                cfg.rules.hud_pos_x = x;
+                cfg.rules.hud_pos_y = y;
+                updated = cfg.rules;
+            }
+            save_rules_config(cfg.root, updated);
+        };
         tcb.on_quit = [this]() { tray.request_quit(); };
-        tray.init(GetModuleHandleW(nullptr), std::move(tcb));
+        std::string init_edge;
+        int init_x = -1;
+        int init_y = -1;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx);
+            init_edge = cfg.rules.hud_dock_edge;
+            init_x = cfg.rules.hud_pos_x;
+            init_y = cfg.rules.hud_pos_y;
+        }
+        tray.init(GetModuleHandleW(nullptr), std::move(tcb), init_edge, init_x, init_y);
 
         worker_thread = std::thread([this]() { telemetry_loop(); });
         return true;
@@ -687,8 +707,17 @@ struct DaemonApp {
         }
 
         if (cmd == "update_rules") {
+            RulesConfig cur;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                cur = cfg.rules;
+            }
             RulesConfig rules = payload.get<RulesConfig>();
             rules.auto_calibrated = true;
+            // HUD dock geometry is owned solely by on_hud_dock_changed so stale UI drafts never overwrite it
+            rules.hud_dock_edge = cur.hud_dock_edge;
+            rules.hud_pos_x = cur.hud_pos_x;
+            rules.hud_pos_y = cur.hud_pos_y;
             save_rules_config(cfg.root, rules);
             {
                 std::lock_guard<std::mutex> lk(state_mtx);
@@ -863,6 +892,7 @@ struct DaemonApp {
         while (!stop_flag.load()) {
             int64_t now = win::now_epoch_ms();
             double elapsed_mins = static_cast<double>(std::max<int64_t>(0, now - prev_tick_ms)) / 60000.0;
+            elapsed_mins = std::min(elapsed_mins, 0.25);
             prev_tick_ms = now;
 
             RulesConfig rules;

@@ -5,6 +5,8 @@
 #endif
 #include <windows.h>
 
+#include <algorithm>
+#include <string>
 #include <vector>
 
 namespace cl {
@@ -40,6 +42,7 @@ struct NvmlProcessInfo_v2 {
 using FnInitV2 = nvmlReturn_t(*)();
 using FnShutdown = nvmlReturn_t(*)();
 using FnGetHandle = nvmlReturn_t(*)(unsigned int, nvmlDevice_t*);
+using FnGetName = nvmlReturn_t(*)(nvmlDevice_t, char*, unsigned int);
 using FnGetTemp = nvmlReturn_t(*)(nvmlDevice_t, int, unsigned int*);
 using FnGetUtil = nvmlReturn_t(*)(nvmlDevice_t, NvmlUtilization*);
 using FnGetMem = nvmlReturn_t(*)(nvmlDevice_t, NvmlMemory*);
@@ -52,6 +55,7 @@ struct NvmlFns {
     FnInitV2 init_v2 = nullptr;
     FnShutdown shutdown = nullptr;
     FnGetHandle get_handle = nullptr;
+    FnGetName get_name = nullptr;
     FnGetTemp get_temp = nullptr;
     FnGetUtil get_util = nullptr;
     FnGetMem get_mem = nullptr;
@@ -107,6 +111,7 @@ bool NvmlTelemetry::init() {
     g_nvml.init_v2 = load_sym<FnInitV2>(mod, "nvmlInit_v2");
     g_nvml.shutdown = load_sym<FnShutdown>(mod, "nvmlShutdown");
     g_nvml.get_handle = load_sym<FnGetHandle>(mod, "nvmlDeviceGetHandleByIndex_v2");
+    g_nvml.get_name = load_sym<FnGetName>(mod, "nvmlDeviceGetName");
     g_nvml.get_temp = load_sym<FnGetTemp>(mod, "nvmlDeviceGetTemperature");
     g_nvml.get_util = load_sym<FnGetUtil>(mod, "nvmlDeviceGetUtilizationRates");
     g_nvml.get_mem = load_sym<FnGetMem>(mod, "nvmlDeviceGetMemoryInfo");
@@ -125,6 +130,16 @@ bool NvmlTelemetry::init() {
     if (g_nvml.get_handle(0, &device_) != kNvmlSuccess || !device_) {
         return false;
     }
+    if (g_nvml.get_name) {
+        char name_buf[128]{};
+        if (g_nvml.get_name(device_, name_buf, static_cast<unsigned int>(sizeof(name_buf))) == kNvmlSuccess) {
+            gpu_name_ = name_buf;
+            while (!gpu_name_.empty() && (gpu_name_.back() == ' ' || gpu_name_.back() == '\t' ||
+                                          gpu_name_.back() == '\r' || gpu_name_.back() == '\n')) {
+                gpu_name_.pop_back();
+            }
+        }
+    }
     initialized_ = true;
     return true;
 }
@@ -133,9 +148,11 @@ void NvmlTelemetry::poll(TelemetrySnapshot& snap, std::unordered_map<uint32_t, d
     out_pid_vram_mb.clear();
     if (!initialized_ || !device_) {
         snap.nvml_available = false;
+        snap.gpu_name.clear();
         return;
     }
     snap.nvml_available = true;
+    snap.gpu_name = gpu_name_;
 
     unsigned int temp = 0;
     if (g_nvml.get_temp && g_nvml.get_temp(device_, kNvmlTempGpu, &temp) == kNvmlSuccess) {

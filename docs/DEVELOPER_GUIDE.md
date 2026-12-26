@@ -32,7 +32,7 @@ Control Local/
 │   ├── set_autostart.ps1            # Enable/disable HKCU Run auto-start for ControlLocal.exe --daemon
 │   └── package_release.ps1          # Package standalone portable Release .zip (single ControlLocal.exe)
 ├── src/
-│   ├── main_app.cpp                 # Multi-call entry point (--daemon / --ui / --elevated)
+│   ├── main_app.cpp                 # Multi-call entry point (--daemon / --ui / --elevated) + Per-Monitor DPI v2
 │   ├── common/                      # Shared types, config loader, IPC, storage_match.hpp, Win32 helpers
 │   ├── controllers/                 # 8 IHwController implementations + registry
 │   ├── daemon/                      # Telemetry, Tiny-ML, SafetyGuard, AiBridge, StorageScanner, Tray/HUD
@@ -121,9 +121,9 @@ nvidia-smi --query-gpu=memory.used,memory.free,utilization.gpu --format=csv
    state_mtx -> profiles_mtx -> safety_mtx
    ```
    Never invert this order or hold UI/state locks while performing disk I/O, IPC round-trips, or spawning child processes.
-2. **Anti-Cheat Safety (Forbidden APIs):** Never introduce any of the following anywhere in tracked source code:
+2. **Anti-Cheat Safety (Forbidden APIs & User-Mode CPU Temp):** Never introduce any of the following anywhere in tracked source code:
    - `PROCESS_VM_READ`, `PROCESS_VM_WRITE`, `PROCESS_ALL_ACCESS`
-   - `WinRing0` or any kernel/Ring-0 driver
+   - `WinRing0` or any kernel/Ring-0 driver (**including for CPU temperature** — keep CPU thermal reads strictly user-mode via Windows PDH `\Thermal Zone Information(*)` and gracefully show `N/A` when unsupported)
    - `SetWindowsHook` / global keyboard-mouse hooks
    - `CreateRemoteThread` or DLL injection
 3. **Storage & Privilege Separation:**

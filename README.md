@@ -15,9 +15,11 @@
   - **Background Daemon (`ControlLocal.exe` / `--daemon`):** idles around **~6–10 MB RAM** and **0 MiB dGPU VRAM** (headless, zero polling waste, DX11 never loaded). Double-clicking `ControlLocal.exe` while the daemon is already running automatically opens/focuses the Dashboard.
   - **Dashboard UI (`ControlLocal.exe --ui`):** runs only when you open the Dashboard, rendered on the **integrated GPU** via DirectX 11 + Dear ImGui, and exits cleanly when closed (**0 MB retained RAM**).
   - **Elevated Helper (`ControlLocal.exe --elevated --from-task`):** runs only on demand via a 1-time Scheduled Task and exits immediately (**0 MB retained RAM**).
-- **Automatic First-Run Hardware Calibration:**
+- **Automatic First-Run Hardware Calibration & Cross-PC Telemetry:**
   - On first launch, Control Local detects your machine's real physical RAM and dGPU VRAM and automatically calibrates safe thresholds (`ram_warn_gb = 70%`, `ram_critical_gb = 88%`, plus `self_shed_ram_free_gb`, `wake_ai_min_ram_free_gb`, and `wake_ai_min_vram_free_mb`).
-  - Calibrated values are saved to gitignored **`config/rules.local.json`**, so upgrades and Git pulls never overwrite your machine's settings.
+  - Calibrated values and Mini Bar dock preferences are saved to gitignored **`config/rules.local.json`**, so upgrades and Git pulls never overwrite your machine's settings.
+  - **100% User-Mode CPU Temperature & Real Turbo Boost Clock:** reads CPU temperature (`°C`) via Windows PDH `\Thermal Zone Information(*)` (gracefully displays `N/A` with an Anti-Cheat safety tooltip on desktop motherboards without ACPI thermal zones — zero Ring-0 drivers) and computes real-time Turbo Boost clock (`GHz`) via `\Processor Information(_Total)\% Processor Performance`, alongside auto-detected CPU/GPU names and core/thread counts.
+  - **Broad PC Compatibility:** automatically discovers all fixed drives (`C:, D:, F:, ...`), detects Desktop PCs without a battery (`Nguồn điện (AC)` instead of a fake `100%`), and supports both **Intel and AMD iGPU** utilization telemetry.
   - RAM warning/critical colors and chart reference lines on both the Mini Hardware Bar and Dashboard adapt dynamically to your calibrated rules.
   - The offline Tiny-ML trainer (`tools/train_gatekeeper.py`) also auto-detects host RAM/VRAM (with optional `--ram-gb` and `--vram-mb` overrides) to scale synthetic training and regression tests proportionally.
 - **Anti-Cheat Safe by Design:** Zero `PROCESS_VM_READ`/`PROCESS_VM_WRITE`, zero `PROCESS_ALL_ACCESS`, zero Ring-0 drivers (`WinRing0`), zero global hooks (`SetWindowsHook`), and zero `CreateRemoteThread`. Protected system processes and known Anti-Cheat binaries are on an immutable deny-list.
@@ -117,17 +119,20 @@ All three surfaces use the exact same mode names and semantic colors so the acti
 
 ### System Tray & Mini Hardware Bar (`Ctrl+Alt+H`)
 - **System Tray Icon:** Quick access to all 5 unified modes (`Auto`, `Gaming`, `AI Work`, `Eco`, `Manual`) with a checkmark on the active mode, plus Open Dashboard, Toggle Mini Bar, and Exit.
-- **Mini Hardware Bar (`Ctrl+Alt+H`):** Press **`Ctrl+Alt+H`** from anywhere to toggle the compact always-on-top telemetry strip (CPU, RAM colored dynamically from your calibrated `rules.local.json`, dGPU temp/util/VRAM, and active mode pill including `SHED` overlay when self-shedding).
+- **4-Edge Auto-Rotating Mini Hardware Bar (`Ctrl+Alt+H`):** Press **`Ctrl+Alt+H`** from anywhere to toggle the compact always-on-top telemetry strip (CPU `%` + `°C`, RAM colored dynamically from your calibrated `rules.local.json`, dGPU temp/util/VRAM, and active mode pill including `SHED` overlay when self-shedding).
+  - **Auto-Rotate & Snap:** drag near **Top** or **Bottom** for the horizontal bar, or drag near **Left** or **Right** to automatically rotate into a slim vertical dock.
+  - **Right-Click Context Menu:** pin directly to any edge (`Trên` / `Dưới` / `Trái (Dọc)` / `Phải (Dọc)`), hide the bar, or open the Dashboard.
+  - **Persistence & Display Resilience:** remembers the last dock edge and position in `config/rules.local.json`, scales crisply with **Per-Monitor DPI v2**, and automatically re-clamps on display/resolution changes (`WM_DISPLAYCHANGE` / `WM_DPICHANGED`) so it never gets lost off-screen.
   - **`Gaming` / `AI` quick buttons:** Highlight brightly in Orange / Purple when active; clicking an already-active mode button toggles cleanly back to **`Auto`**.
   - **`Trim` button:** Triggers a quick working-set trim and flashes **`OK ✓`** briefly for instant visual feedback.
   - **`Bg` button:** Indicates whether background app groups are currently paused (`Bg:ON`).
-  - Auto-hides during fullscreen apps when `hud_auto_hide_fullscreen` is enabled.
+  - **Fullscreen Auto-Hide:** hides automatically during both **Exclusive** and **Borderless Fullscreen** apps/videos when `hud_auto_hide_fullscreen` is enabled.
 
 ### Dashboard Walkthrough — 4 Main Tabs + `Cài đặt & Nhật ký`
 The Dashboard Header shows 5 clean 1-click mode buttons (`Auto`, `Gaming`, `AI Work`, `Eco`, `Manual`) plus `[Trim RAM]`, `[Stop AI]`, `[Mini Bar]`, and status badges. Whenever a Tier-2 AI proposal awaits confirmation, a compact yellow **Approval Banner** appears at the top of the window across every tab with inline `[Duyệt]`, `[Từ chối]`, and `[Xem tất cả]` buttons.
 
 #### 1. `Tổng quan` (Monitor)
-4 live auto-scaled charts (CPU, RAM with dynamic calibrated warning line, iGPU, and dGPU temp/VRAM/utilization), a compact **Power / Local AI / Disk** strip, and the **Top 5 RAM** applications list.
+4 live auto-scaled charts (CPU with `% | GHz | °C` and auto-detected CPU name/core count, RAM with dynamic calibrated warning line, iGPU, and dGPU with auto-detected GPU name + temp/VRAM/utilization), a compact **Power (Desktop AC / Battery) / Local AI / Fixed Disks** strip, and the **Top 5 RAM** applications list.
 
 #### 2. `Ứng dụng` (Apps & Startup)
 Unified into 2 sub-tabs (no duplicate process tables):

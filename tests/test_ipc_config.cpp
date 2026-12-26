@@ -9,6 +9,7 @@
 #include "common/ipc.hpp"
 #include "common/types.hpp"
 #include "common/win_utils.hpp"
+#include "daemon/telemetry_win.hpp"
 
 int main() {
     // 1. Frame encode/decode round-trip
@@ -73,11 +74,56 @@ int main() {
     auto c32 = cl::calibrate_rules_for_hardware(base_rules, 32.0, 12288.0);
     CL_CHECK(c32.ram_warn_gb == 22.5 && c32.ram_critical_gb == 28.0 && c32.wake_ai_min_vram_free_mb == 4500.0);
     // Round-trip new RulesConfig fields via JSON
+    c16.hud_dock_edge = "right";
+    c16.hud_pos_x = 1234;
+    c16.hud_pos_y = 240;
     nlohmann::json rj = c16;
     auto c16_rt = rj.get<cl::RulesConfig>();
     CL_CHECK(c16_rt.auto_calibrated == true);
     CL_CHECK(c16_rt.ram_is_flex_dual == false);
     CL_CHECK(c16_rt.ram_dual_channel_limit_gb == 0.0);
+    CL_CHECK(c16_rt.hud_dock_edge == "right");
+    CL_CHECK(c16_rt.hud_pos_x == 1234);
+    CL_CHECK(c16_rt.hud_pos_y == 240);
+
+    // 2d. Round-trip new TelemetrySnapshot fields via JSON
+    cl::TelemetrySnapshot ts;
+    ts.cpu_name = "Test CPU";
+    ts.cpu_physical_cores = 6;
+    ts.cpu_logical_cores = 12;
+    ts.cpu_temp_c = 63.5;
+    ts.cpu_temp_available = true;
+    ts.gpu_name = "Test GPU";
+    ts.has_battery = false;
+    nlohmann::json tj = ts;
+    auto ts_rt = tj.get<cl::TelemetrySnapshot>();
+    CL_CHECK(ts_rt.cpu_name == "Test CPU");
+    CL_CHECK(ts_rt.cpu_physical_cores == 6);
+    CL_CHECK(ts_rt.cpu_logical_cores == 12);
+    CL_CHECK(ts_rt.cpu_temp_c == 63.5);
+    CL_CHECK(ts_rt.cpu_temp_available == true);
+    CL_CHECK(ts_rt.gpu_name == "Test GPU");
+    CL_CHECK(ts_rt.has_battery == false);
+
+    // Missing optional fields keep defaults cleanly
+    cl::TelemetrySnapshot ts_def = nlohmann::json::object().get<cl::TelemetrySnapshot>();
+    CL_CHECK(ts_def.has_battery == true);
+    CL_CHECK(ts_def.cpu_temp_available == false);
+    CL_CHECK(ts_def.cpu_temp_c == 0.0);
+    cl::RulesConfig rc_def = nlohmann::json::object().get<cl::RulesConfig>();
+    CL_CHECK(rc_def.hud_dock_edge == "top");
+    CL_CHECK(rc_def.hud_pos_x == -1);
+    CL_CHECK(rc_def.hud_pos_y == -1);
+
+    // 2e. Live WinTelemetry smoke test
+    cl::WinTelemetry wt;
+    CL_CHECK(wt.init());
+    cl::TelemetrySnapshot live_snap;
+    wt.poll_system(live_snap, 16.0);
+    CL_CHECK(live_snap.cpu_logical_cores > 0);
+    CL_CHECK(!live_snap.cpu_name.empty());
+    CL_CHECK(live_snap.cpu_mhz > 0.0);
+    CL_CHECK(!live_snap.disks.empty());
 
     // 3. Live Named Pipe IPC round-trip on test pipe name
     const wchar_t* test_pipe = L"\\\\.\\pipe\\ControlLocalIPC_UnitTest";

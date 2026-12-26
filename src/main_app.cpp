@@ -3,9 +3,27 @@
 
 #include <shellapi.h>
 
+#include <cstdint>
 #include <string>
 
+namespace {
+
+void enable_per_monitor_dpi_v2() {
+    using FnSetProcessDpiAwarenessContext = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+    if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+        auto fn = reinterpret_cast<FnSetProcessDpiAwarenessContext>(
+            GetProcAddress(user32, "SetProcessDpiAwarenessContext"));
+        if (fn) {
+            fn(reinterpret_cast<DPI_AWARENESS_CONTEXT>(static_cast<intptr_t>(-4)));
+        }
+    }
+}
+
+} // namespace
+
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLine, int nCmdShow) {
+    enable_per_monitor_dpi_v2();
+
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
 

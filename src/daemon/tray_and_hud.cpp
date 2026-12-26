@@ -11,7 +11,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
+
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED 0x02E0
+#endif
 
 namespace cl {
 
@@ -34,8 +39,92 @@ constexpr UINT kMenuStopAi = 2021;
 constexpr UINT kMenuToggleBg = 2023;
 constexpr UINT kMenuQuit = 2099;
 
-constexpr int kHudWidth = 900;
-constexpr int kHudHeight = 34;
+constexpr UINT kHudMenuTop = 2101;
+constexpr UINT kHudMenuBottom = 2102;
+constexpr UINT kHudMenuLeft = 2103;
+constexpr UINT kHudMenuRight = 2104;
+constexpr UINT kHudMenuHide = 2105;
+constexpr UINT kHudMenuOpenUi = 2106;
+
+// Base dimensions at 96 DPI
+constexpr int kHudHorizWidth = 960;
+constexpr int kHudHorizHeight = 34;
+constexpr int kHudVertWidth = 104;
+constexpr int kHudVertHeight = 436;
+
+using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+
+UINT query_window_dpi(HWND hwnd) {
+    static GetDpiForWindowFn fn = []() -> GetDpiForWindowFn {
+        HMODULE u32 = GetModuleHandleW(L"user32.dll");
+        if (!u32) u32 = LoadLibraryW(L"user32.dll");
+        if (!u32) return nullptr;
+        return reinterpret_cast<GetDpiForWindowFn>(
+            reinterpret_cast<void*>(GetProcAddress(u32, "GetDpiForWindow")));
+    }();
+    if (fn && hwnd) {
+        UINT dpi = fn(hwnd);
+        if (dpi > 0) return dpi;
+    }
+    HDC hdc = GetDC(hwnd);
+    if (hdc) {
+        int dpi = GetDeviceCaps(hdc, LOGPIXELSX);
+        ReleaseDC(hwnd, hdc);
+        if (dpi > 0) return static_cast<UINT>(dpi);
+    }
+    return 96;
+}
+
+bool is_vertical_edge(HudDockEdge edge) {
+    return edge == HudDockEdge::Left || edge == HudDockEdge::Right;
+}
+
+double compute_ram_pct(const TelemetrySnapshot& t) {
+    double pct = t.ram_used_pct;
+    if (pct <= 0.0 && t.ram_total_gb > 0.0) {
+        pct = (t.ram_used_gb / t.ram_total_gb) * 100.0;
+    }
+    return pct;
+}
+
+COLORREF cpu_temp_rgb(double temp_c) {
+    if (temp_c >= 85.0) return RGB(248, 113, 113); // Red
+    if (temp_c >= 75.0) return RGB(250, 204, 21);  // Yellow
+    return RGB(226, 232, 240);                     // Light slate
+}
+
+COLORREF ram_rgb(const HudState& s) {
+    if (s.telemetry.ram_used_gb < s.ram_warn_gb) return RGB(74, 222, 128);
+    if (s.telemetry.ram_used_gb < s.ram_critical_gb) return RGB(250, 204, 21);
+    return RGB(248, 113, 113);
+}
+
+void resolve_mode_style(const HudState& s, COLORREF& mode_bg, COLORREF& mode_border, const wchar_t*& mode_txt) {
+    mode_bg = RGB(22, 163, 74);
+    mode_border = RGB(134, 239, 172);
+    mode_txt = L"AUTO";
+    if (s.mode == OperatingMode::ManualPause) {
+        mode_bg = RGB(71, 85, 105);
+        mode_border = RGB(148, 163, 184);
+        mode_txt = L"MANUAL";
+    } else if (s.self_shed) {
+        mode_bg = RGB(194, 65, 12);
+        mode_border = RGB(251, 146, 60);
+        mode_txt = L"SHED";
+    } else if (s.mode == OperatingMode::Gaming) {
+        mode_bg = RGB(234, 88, 12);
+        mode_border = RGB(253, 186, 116);
+        mode_txt = L"GAMING";
+    } else if (s.mode == OperatingMode::AiCoding) {
+        mode_bg = RGB(147, 51, 234);
+        mode_border = RGB(216, 180, 254);
+        mode_txt = L"AI WORK";
+    } else if (s.mode == OperatingMode::Eco) {
+        mode_bg = RGB(8, 145, 178);
+        mode_border = RGB(103, 232, 249);
+        mode_txt = L"ECO";
+    }
+}
 
 struct ButtonRect {
     RECT rc;
@@ -125,12 +214,12 @@ COLORREF icon_color_for_state(int st) {
     }
 }
 
-void draw_pill(HDC hdc, RECT rc, COLORREF bg, COLORREF border, const wchar_t* text, COLORREF fg, HFONT font, int btn_slot = -1, int btn_id = BTN_NONE) {
+void draw_pill(HDC hdc, RECT rc, COLORREF bg, COLORREF border, const wchar_t* text, COLORREF fg, HFONT font, int radius, int btn_slot = -1, int btn_id = BTN_NONE) {
     HBRUSH br = CreateSolidBrush(bg);
     HPEN pen = CreatePen(PS_SOLID, 1, border);
     HGDIOBJ old_br = SelectObject(hdc, br);
     HGDIOBJ old_pen = SelectObject(hdc, pen);
-    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 6, 6);
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
     SelectObject(hdc, old_br);
     SelectObject(hdc, old_pen);
     DeleteObject(br);
@@ -145,7 +234,37 @@ void draw_pill(HDC hdc, RECT rc, COLORREF bg, COLORREF border, const wchar_t* te
     }
 }
 
+void draw_card_box(HDC hdc, RECT rc, COLORREF bg, COLORREF border, int radius) {
+    HBRUSH br = CreateSolidBrush(bg);
+    HPEN pen = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ old_br = SelectObject(hdc, br);
+    HGDIOBJ old_pen = SelectObject(hdc, pen);
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+    SelectObject(hdc, old_br);
+    SelectObject(hdc, old_pen);
+    DeleteObject(br);
+    DeleteObject(pen);
+}
+
 } // namespace
+
+HudDockEdge dock_edge_from_string(const std::string& s) {
+    std::string lower = win::to_lower_ascii(s);
+    if (lower == "bottom") return HudDockEdge::Bottom;
+    if (lower == "left") return HudDockEdge::Left;
+    if (lower == "right") return HudDockEdge::Right;
+    return HudDockEdge::Top;
+}
+
+const char* dock_edge_to_string(HudDockEdge edge) {
+    switch (edge) {
+        case HudDockEdge::Bottom: return "bottom";
+        case HudDockEdge::Left: return "left";
+        case HudDockEdge::Right: return "right";
+        case HudDockEdge::Top:
+        default: return "top";
+    }
+}
 
 TrayAndHud::~TrayAndHud() {
     if (tray_hwnd_) {
@@ -170,10 +289,17 @@ TrayAndHud::~TrayAndHud() {
     g_instance = nullptr;
 }
 
-bool TrayAndHud::init(void* hinstance, TrayCallbacks callbacks) {
+int TrayAndHud::scale_px(int px) const {
+    UINT dpi = query_window_dpi(static_cast<HWND>(hud_hwnd_));
+    return MulDiv(px, static_cast<int>(dpi), 96);
+}
+
+bool TrayAndHud::init(void* hinstance, TrayCallbacks callbacks,
+                      const std::string& initial_edge, int initial_x, int initial_y) {
     hinstance_ = hinstance ? hinstance : GetModuleHandleW(nullptr);
     cb_ = std::move(callbacks);
     g_instance = this;
+    dock_edge_ = dock_edge_from_string(initial_edge);
     HINSTANCE hi = static_cast<HINSTANCE>(hinstance_);
 
     // Hidden message-only window for tray icon and Ctrl+Alt+H hotkey
@@ -204,7 +330,7 @@ bool TrayAndHud::init(void* hinstance, TrayCallbacks callbacks) {
     wcscpy_s(nid.szTip, L"Control Local \u2014 Auto");
     Shell_NotifyIconW(NIM_ADD, &nid);
 
-    // Mini Hardware Bar (pure Win32 layered topmost tool window, 0 RTX VRAM)
+    // Mini Hardware Bar (pure Win32 layered topmost tool window, 0 dGPU VRAM)
     WNDCLASSW hc{};
     hc.lpfnWndProc = reinterpret_cast<WNDPROC>(&TrayAndHud::hud_wnd_proc);
     hc.hInstance = hi;
@@ -212,25 +338,25 @@ bool TrayAndHud::init(void* hinstance, TrayCallbacks callbacks) {
     hc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     RegisterClassW(&hc);
 
-    int screen_w = GetSystemMetrics(SM_CXSCREEN);
-    int x = std::max(0, (screen_w - kHudWidth) / 2);
-    int y = 6;
+    bool vert = is_vertical_edge(dock_edge_);
+    hud_w_ = scale_px(vert ? kHudVertWidth : kHudHorizWidth);
+    hud_h_ = scale_px(vert ? kHudVertHeight : kHudHorizHeight);
+
     HWND hh = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
         hc.lpszClassName,
         L"Control Local Bar",
         WS_POPUP,
-        x, y, kHudWidth, kHudHeight,
+        0, 0, hud_w_, hud_h_,
         nullptr, nullptr, hi, nullptr);
     if (!hh) return false;
     hud_hwnd_ = hh;
 
     // 70% alpha when idle
     SetLayeredWindowAttributes(hh, 0, 179, LWA_ALPHA);
-    HRGN rgn = CreateRoundRectRgn(0, 0, kHudWidth + 1, kHudHeight + 1, 10, 10);
-    SetWindowRgn(hh, rgn, TRUE);
+    apply_dock_geometry(dock_edge_, initial_x, initial_y, false);
     ShowWindow(hh, SW_SHOWNOACTIVATE);
-    paint_hud();
+    UpdateWindow(hh);
     return true;
 }
 
@@ -343,7 +469,7 @@ void TrayAndHud::apply_hud_visibility() {
         s = state_;
         wants = user_wants_hud_;
     }
-    bool hide_fs = s.auto_hide_fullscreen && s.telemetry.is_exclusive_fullscreen;
+    bool hide_fs = s.auto_hide_fullscreen && (s.telemetry.is_exclusive_fullscreen || s.telemetry.is_fullscreen);
     HWND hh = static_cast<HWND>(hud_hwnd_);
     if (wants && !hide_fs) {
         if (!IsWindowVisible(hh)) ShowWindow(hh, SW_SHOWNOACTIVATE);
@@ -387,6 +513,297 @@ void TrayAndHud::show_tray_menu() {
     DestroyMenu(menu);
 }
 
+void TrayAndHud::show_hud_context_menu() {
+    HWND hh = static_cast<HWND>(hud_hwnd_);
+    if (!hh) return;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+
+    AppendMenuW(menu, MF_STRING | (dock_edge_ == HudDockEdge::Top ? MF_CHECKED : 0), kHudMenuTop, L"Ghim c\u1EA1nh Tr\u00EAn");
+    AppendMenuW(menu, MF_STRING | (dock_edge_ == HudDockEdge::Bottom ? MF_CHECKED : 0), kHudMenuBottom, L"Ghim c\u1EA1nh D\u01B0\u1EDBi");
+    AppendMenuW(menu, MF_STRING | (dock_edge_ == HudDockEdge::Left ? MF_CHECKED : 0), kHudMenuLeft, L"Ghim c\u1EA1nh Tr\u00E1i (D\u1ECDc)");
+    AppendMenuW(menu, MF_STRING | (dock_edge_ == HudDockEdge::Right ? MF_CHECKED : 0), kHudMenuRight, L"Ghim c\u1EA1nh Ph\u1EA3i (D\u1ECDc)");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kHudMenuHide, L"\u1EA8n thanh (Ctrl+Alt+H)");
+    AppendMenuW(menu, MF_STRING, kHudMenuOpenUi, L"M\u1EDF Dashboard");
+
+    POINT pt{};
+    GetCursorPos(&pt);
+    SetForegroundWindow(hh);
+    UINT cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hh, nullptr);
+    PostMessageW(hh, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+
+    RECT wr{};
+    GetWindowRect(hh, &wr);
+    switch (cmd) {
+        case kHudMenuTop:    apply_dock_geometry(HudDockEdge::Top, -1, -1, true); break;
+        case kHudMenuBottom: apply_dock_geometry(HudDockEdge::Bottom, -1, -1, true); break;
+        case kHudMenuLeft:   apply_dock_geometry(HudDockEdge::Left, -1, -1, true); break;
+        case kHudMenuRight:  apply_dock_geometry(HudDockEdge::Right, -1, -1, true); break;
+        case kHudMenuHide:   set_hud_visible(false); break;
+        case kHudMenuOpenUi:
+            if (cb_.on_open_ui) cb_.on_open_ui();
+            break;
+        default: break;
+    }
+}
+
+void TrayAndHud::paint_hud_horizontal(void* mem_dc, int w, int h, const HudState& s, void* font_p) {
+    HDC mem = static_cast<HDC>(mem_dc);
+    HFONT font = static_cast<HFONT>(font_p);
+    int pill_top = scale_px(5);
+    int pill_bot = h - scale_px(5);
+    int pill_rad = scale_px(6);
+
+    int x = scale_px(8);
+
+    // Mode pill (width 78)
+    COLORREF mode_bg = 0;
+    COLORREF mode_border = 0;
+    const wchar_t* mode_txt = L"AUTO";
+    resolve_mode_style(s, mode_bg, mode_border, mode_txt);
+    draw_pill(mem, {x, pill_top, x + scale_px(78), pill_bot}, mode_bg, mode_border, mode_txt, RGB(248, 250, 252), font, pill_rad, 0, BTN_MODE);
+    x += scale_px(86); // 78 + 8
+
+    // CPU metric (width 106)
+    wchar_t buf[128]{};
+    if (s.telemetry.cpu_temp_available) {
+        swprintf_s(buf, L"CPU %2.0f%% %.0f\u00B0C", s.telemetry.cpu_pct, s.telemetry.cpu_temp_c);
+        SetTextColor(mem, cpu_temp_rgb(s.telemetry.cpu_temp_c));
+    } else {
+        swprintf_s(buf, L"CPU %2.0f%%", s.telemetry.cpu_pct);
+        SetTextColor(mem, RGB(226, 232, 240));
+    }
+    RECT r_cpu = {x, 0, x + scale_px(106), h};
+    DrawTextW(mem, buf, -1, &r_cpu, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    x += scale_px(112); // 106 + 6
+
+    // RAM metric (width 162)
+    COLORREF ram_col = ram_rgb(s);
+    if (s.ram_is_flex_dual && s.ram_dual_channel_limit_gb > 1.0) {
+        const wchar_t* ch_tag = (s.telemetry.ram_used_gb < s.ram_dual_channel_limit_gb) ? L"Dual" : L"Single";
+        swprintf_s(buf, L"RAM %.1f/%.1fG (%s)", s.telemetry.ram_used_gb, s.telemetry.ram_total_gb, ch_tag);
+    } else {
+        swprintf_s(buf, L"RAM %.1f/%.1fG (%.0f%%)", s.telemetry.ram_used_gb, s.telemetry.ram_total_gb, compute_ram_pct(s.telemetry));
+    }
+    SetTextColor(mem, ram_col);
+    RECT r_ram = {x, 0, x + scale_px(162), h};
+    DrawTextW(mem, buf, -1, &r_ram, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    x += scale_px(168); // 162 + 6
+
+    // GPU metric (width 196)
+    COLORREF gpu_col = (s.telemetry.rtx_temp_c >= s.thermal_warn_c) ? RGB(248, 113, 113) : RGB(196, 181, 253);
+    if (s.telemetry.nvml_available) {
+        swprintf_s(buf, L"GPU %.0f\u00B0C %.1f/%.1fG %.0fW",
+                   s.telemetry.rtx_temp_c,
+                   s.telemetry.rtx_vram_used_mb / 1024.0,
+                   s.telemetry.rtx_vram_total_mb / 1024.0,
+                   s.telemetry.rtx_power_w);
+    } else {
+        swprintf_s(buf, L"GPU N/A");
+    }
+    SetTextColor(mem, gpu_col);
+    RECT r_gpu = {x, 0, x + scale_px(196), h};
+    DrawTextW(mem, buf, -1, &r_gpu, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    x += scale_px(202); // 196 + 6
+
+    // Quick action buttons
+    bool gaming_on = (s.mode == OperatingMode::Gaming);
+    draw_pill(mem, {x, pill_top, x + scale_px(66), pill_bot},
+              gaming_on ? RGB(234, 88, 12) : RGB(38, 46, 60),
+              gaming_on ? RGB(255, 255, 255) : RGB(71, 85, 105),
+              L"Gaming",
+              gaming_on ? RGB(255, 255, 255) : RGB(253, 186, 116),
+              font, pill_rad, 1, BTN_GAME);
+    x += scale_px(72); // 66 + 6
+
+    bool ai_on = (s.mode == OperatingMode::AiCoding);
+    draw_pill(mem, {x, pill_top, x + scale_px(44), pill_bot},
+              ai_on ? RGB(147, 51, 234) : RGB(38, 46, 60),
+              ai_on ? RGB(255, 255, 255) : RGB(71, 85, 105),
+              L"AI",
+              ai_on ? RGB(255, 255, 255) : RGB(216, 180, 254),
+              font, pill_rad, 2, BTN_AI);
+    x += scale_px(50); // 44 + 6
+
+    bool trim_flashing = (win::now_epoch_ms() < trim_flash_until_ms_);
+    draw_pill(mem, {x, pill_top, x + scale_px(52), pill_bot},
+              trim_flashing ? RGB(22, 163, 74) : RGB(38, 46, 60),
+              trim_flashing ? RGB(134, 239, 172) : RGB(71, 85, 105),
+              trim_flashing ? L"OK \u2713" : L"Trim",
+              trim_flashing ? RGB(255, 255, 255) : RGB(134, 239, 172),
+              font, pill_rad, 3, BTN_TRIM);
+    x += scale_px(58); // 52 + 6
+
+    draw_pill(mem, {x, pill_top, x + scale_px(58), pill_bot},
+              s.bg_paused ? RGB(180, 83, 9) : RGB(38, 46, 60),
+              s.bg_paused ? RGB(251, 191, 36) : RGB(71, 85, 105),
+              s.bg_paused ? L"Bg:ON" : L"Bg",
+              s.bg_paused ? RGB(255, 255, 255) : RGB(226, 232, 240),
+              font, pill_rad, 4, BTN_BG);
+    x += scale_px(66); // 58 + 8
+
+    // Pending badge (width 44)
+    wchar_t pbuf[32]{};
+    swprintf_s(pbuf, L"%zu!", s.pending_count);
+    COLORREF pbg = s.pending_count > 0 ? RGB(161, 98, 7) : RGB(30, 36, 46);
+    COLORREF pfg = s.pending_count > 0 ? RGB(254, 240, 138) : RGB(148, 163, 184);
+    draw_pill(mem, {x, pill_top, x + scale_px(44), pill_bot}, pbg, RGB(71, 85, 105), pbuf, pfg, font, pill_rad, 5, BTN_PENDING);
+    x += scale_px(50); // 44 + 6
+
+    // Open UI button (rest of width, ~80px at 96 DPI)
+    int ui_right = (std::max)(x + scale_px(24), w - scale_px(8));
+    draw_pill(mem, {x, pill_top, ui_right, pill_bot}, RGB(30, 64, 175), RGB(96, 165, 250), L"UI", RGB(248, 250, 252), font, pill_rad, 6, BTN_UI);
+}
+
+void TrayAndHud::paint_hud_vertical(void* mem_dc, int w, int h, const HudState& s, void* font_p, void* small_font_p) {
+    (void)h;
+    HDC mem = static_cast<HDC>(mem_dc);
+    HFONT font = static_cast<HFONT>(font_p);
+    HFONT small_font = static_cast<HFONT>(small_font_p);
+
+    int pad = scale_px(6);
+    int gap = scale_px(4);
+    int pill_rad = scale_px(6);
+    int left = pad;
+    int right = w - pad;
+    int full_w = right - left;
+    int half_w = (full_w - gap) / 2;
+    int x1_end = left + half_w;
+    int x2 = x1_end + gap;
+
+    COLORREF card_bg = RGB(25, 31, 41);
+    COLORREF card_border = RGB(42, 51, 66);
+    COLORREF muted_fg = RGB(148, 163, 184);
+    wchar_t buf[64]{};
+
+    int y = scale_px(10);
+
+    // Mode pill (full width)
+    COLORREF mode_bg = 0;
+    COLORREF mode_border = 0;
+    const wchar_t* mode_txt = L"AUTO";
+    resolve_mode_style(s, mode_bg, mode_border, mode_txt);
+    draw_pill(mem, {left, y, right, y + scale_px(32)}, mode_bg, mode_border, mode_txt, RGB(248, 250, 252), font, pill_rad, 0, BTN_MODE);
+    y += scale_px(46); // 32 + 14
+
+    // CPU block
+    int blk_h = scale_px(50);
+    draw_card_box(mem, {left, y, right, y + blk_h}, card_bg, card_border, pill_rad);
+    RECT r_lbl = {left + scale_px(2), y + scale_px(4), right - scale_px(2), y + scale_px(22)};
+    RECT r_val = {left + scale_px(2), y + scale_px(24), right - scale_px(2), y + blk_h - scale_px(4)};
+    HGDIOBJ old_f = SelectObject(mem, small_font);
+    SetTextColor(mem, muted_fg);
+    DrawTextW(mem, L"CPU", -1, &r_lbl, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(mem, font);
+    if (s.telemetry.cpu_temp_available) {
+        swprintf_s(buf, L"%.0f%% %.0f\u00B0C", s.telemetry.cpu_pct, s.telemetry.cpu_temp_c);
+        SetTextColor(mem, cpu_temp_rgb(s.telemetry.cpu_temp_c));
+    } else {
+        swprintf_s(buf, L"%.0f%%", s.telemetry.cpu_pct);
+        SetTextColor(mem, RGB(226, 232, 240));
+    }
+    DrawTextW(mem, buf, -1, &r_val, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(mem, old_f);
+    y += blk_h + scale_px(10);
+
+    // RAM block
+    draw_card_box(mem, {left, y, right, y + blk_h}, card_bg, card_border, pill_rad);
+    COLORREF rcol = ram_rgb(s);
+    r_lbl = {left + scale_px(2), y + scale_px(4), right - scale_px(2), y + scale_px(22)};
+    r_val = {left + scale_px(2), y + scale_px(24), right - scale_px(2), y + blk_h - scale_px(4)};
+    old_f = SelectObject(mem, small_font);
+    swprintf_s(buf, L"RAM %.0f%%", compute_ram_pct(s.telemetry));
+    SetTextColor(mem, rcol);
+    DrawTextW(mem, buf, -1, &r_lbl, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(mem, font);
+    swprintf_s(buf, L"%.1f/%.1fG", s.telemetry.ram_used_gb, s.telemetry.ram_total_gb);
+    DrawTextW(mem, buf, -1, &r_val, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(mem, old_f);
+    y += blk_h + scale_px(10);
+
+    // GPU block
+    draw_card_box(mem, {left, y, right, y + blk_h}, card_bg, card_border, pill_rad);
+    r_lbl = {left + scale_px(2), y + scale_px(4), right - scale_px(2), y + scale_px(22)};
+    r_val = {left + scale_px(2), y + scale_px(24), right - scale_px(2), y + blk_h - scale_px(4)};
+    old_f = SelectObject(mem, small_font);
+    if (s.telemetry.nvml_available) {
+        COLORREF gpu_col = (s.telemetry.rtx_temp_c >= s.thermal_warn_c) ? RGB(248, 113, 113) : RGB(196, 181, 253);
+        SetTextColor(mem, gpu_col);
+        swprintf_s(buf, L"GPU %.0f\u00B0C", s.telemetry.rtx_temp_c);
+        DrawTextW(mem, buf, -1, &r_lbl, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(mem, font);
+        swprintf_s(buf, L"%.1f/%.1fG", s.telemetry.rtx_vram_used_mb / 1024.0, s.telemetry.rtx_vram_total_mb / 1024.0);
+        DrawTextW(mem, buf, -1, &r_val, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    } else {
+        SetTextColor(mem, muted_fg);
+        DrawTextW(mem, L"GPU", -1, &r_lbl, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(mem, font);
+        DrawTextW(mem, L"N/A", -1, &r_val, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    SelectObject(mem, old_f);
+    y += blk_h + scale_px(12);
+
+    // Separator line
+    int sep_y = y + scale_px(4);
+    HPEN sep_pen = CreatePen(PS_SOLID, 1, RGB(52, 62, 78));
+    HGDIOBJ old_pen = SelectObject(mem, sep_pen);
+    MoveToEx(mem, left + scale_px(4), sep_y, nullptr);
+    LineTo(mem, right - scale_px(4), sep_y);
+    SelectObject(mem, old_pen);
+    DeleteObject(sep_pen);
+    y = sep_y + scale_px(14);
+
+    // Action buttons
+    int btn_h = scale_px(36);
+    int btn_gap = scale_px(8);
+
+    bool gaming_on = (s.mode == OperatingMode::Gaming);
+    draw_pill(mem, {left, y, right, y + btn_h},
+              gaming_on ? RGB(234, 88, 12) : RGB(38, 46, 60),
+              gaming_on ? RGB(255, 255, 255) : RGB(71, 85, 105),
+              L"Gaming",
+              gaming_on ? RGB(255, 255, 255) : RGB(253, 186, 116),
+              font, pill_rad, 1, BTN_GAME);
+    y += btn_h + btn_gap;
+
+    bool ai_on = (s.mode == OperatingMode::AiCoding);
+    draw_pill(mem, {left, y, right, y + btn_h},
+              ai_on ? RGB(147, 51, 234) : RGB(38, 46, 60),
+              ai_on ? RGB(255, 255, 255) : RGB(71, 85, 105),
+              L"AI",
+              ai_on ? RGB(255, 255, 255) : RGB(216, 180, 254),
+              font, pill_rad, 2, BTN_AI);
+    y += btn_h + btn_gap;
+
+    // Trim + Bg side-by-side
+    bool trim_flashing = (win::now_epoch_ms() < trim_flash_until_ms_);
+    draw_pill(mem, {left, y, x1_end, y + btn_h},
+              trim_flashing ? RGB(22, 163, 74) : RGB(38, 46, 60),
+              trim_flashing ? RGB(134, 239, 172) : RGB(71, 85, 105),
+              trim_flashing ? L"OK \u2713" : L"Trim",
+              trim_flashing ? RGB(255, 255, 255) : RGB(134, 239, 172),
+              small_font, pill_rad, 3, BTN_TRIM);
+
+    draw_pill(mem, {x2, y, right, y + btn_h},
+              s.bg_paused ? RGB(180, 83, 9) : RGB(38, 46, 60),
+              s.bg_paused ? RGB(251, 191, 36) : RGB(71, 85, 105),
+              s.bg_paused ? L"Bg:ON" : L"Bg",
+              s.bg_paused ? RGB(255, 255, 255) : RGB(226, 232, 240),
+              small_font, pill_rad, 4, BTN_BG);
+    y += btn_h + btn_gap;
+
+    // Pending + UI side-by-side
+    wchar_t pbuf[32]{};
+    swprintf_s(pbuf, L"%zu!", s.pending_count);
+    COLORREF pbg = s.pending_count > 0 ? RGB(161, 98, 7) : RGB(30, 36, 46);
+    COLORREF pfg = s.pending_count > 0 ? RGB(254, 240, 138) : muted_fg;
+    draw_pill(mem, {left, y, x1_end, y + btn_h}, pbg, RGB(71, 85, 105), pbuf, pfg, small_font, pill_rad, 5, BTN_PENDING);
+
+    draw_pill(mem, {x2, y, right, y + btn_h}, RGB(30, 64, 175), RGB(96, 165, 250), L"UI", RGB(248, 250, 252), small_font, pill_rad, 6, BTN_UI);
+}
+
 void TrayAndHud::paint_hud() {
     HWND hh = static_cast<HWND>(hud_hwnd_);
     if (!hh) return;
@@ -400,151 +817,52 @@ void TrayAndHud::paint_hud() {
     HDC hdc = BeginPaint(hh, &ps);
     RECT client{};
     GetClientRect(hh, &client);
+    if (client.right <= 0 || client.bottom <= 0) {
+        EndPaint(hh, &ps);
+        return;
+    }
 
     HDC mem = CreateCompatibleDC(hdc);
     HBITMAP bmp = CreateCompatibleBitmap(hdc, client.right, client.bottom);
     HGDIOBJ old_bmp = SelectObject(mem, bmp);
+
+    // Clear button hitboxes before recomputing for current orientation
+    for (auto& b : g_hud_buttons) {
+        b = {};
+    }
 
     // Background dark slate
     HBRUSH bg = CreateSolidBrush(RGB(18, 22, 29));
     FillRect(mem, &client, bg);
     DeleteObject(bg);
 
+    int outer_rad = scale_px(10);
     HPEN border = CreatePen(PS_SOLID, 1, RGB(52, 62, 78));
     HGDIOBJ old_pen = SelectObject(mem, border);
     HGDIOBJ old_br = SelectObject(mem, GetStockObject(NULL_BRUSH));
-    RoundRect(mem, 0, 0, client.right, client.bottom, 10, 10);
+    RoundRect(mem, 0, 0, client.right, client.bottom, outer_rad, outer_rad);
     SelectObject(mem, old_br);
     SelectObject(mem, old_pen);
     DeleteObject(border);
 
-    HFONT font = CreateFontW(13, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+    HFONT font = CreateFontW(scale_px(13), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    HFONT small_font = CreateFontW(scale_px(11), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
     HFONT old_font = static_cast<HFONT>(SelectObject(mem, font));
     SetBkMode(mem, TRANSPARENT);
 
-    int x = 8;
-    // Mode pill (leftmost, unified color & label)
-    COLORREF mode_bg = RGB(22, 163, 74);
-    COLORREF mode_border = RGB(134, 239, 172);
-    const wchar_t* mode_txt = L"AUTO";
-    if (s.mode == OperatingMode::ManualPause) {
-        mode_bg = RGB(71, 85, 105);
-        mode_border = RGB(148, 163, 184);
-        mode_txt = L"MANUAL";
-    } else if (s.self_shed) {
-        mode_bg = RGB(194, 65, 12);
-        mode_border = RGB(251, 146, 60);
-        mode_txt = L"SHED";
-    } else if (s.mode == OperatingMode::Gaming) {
-        mode_bg = RGB(234, 88, 12);
-        mode_border = RGB(253, 186, 116);
-        mode_txt = L"GAMING";
-    } else if (s.mode == OperatingMode::AiCoding) {
-        mode_bg = RGB(147, 51, 234);
-        mode_border = RGB(216, 180, 254);
-        mode_txt = L"AI WORK";
-    } else if (s.mode == OperatingMode::Eco) {
-        mode_bg = RGB(8, 145, 178);
-        mode_border = RGB(103, 232, 249);
-        mode_txt = L"ECO";
-    }
-    draw_pill(mem, {x, 5, x + 78, kHudHeight - 5}, mode_bg, mode_border, mode_txt, RGB(248, 250, 252), font, 0, BTN_MODE);
-    x += 86;
-
-    // CPU metric
-    wchar_t buf[128]{};
-    swprintf_s(buf, L"CPU %2.0f%%", s.telemetry.cpu_pct);
-    SetTextColor(mem, RGB(226, 232, 240));
-    RECT r_cpu = {x, 0, x + 68, kHudHeight};
-    DrawTextW(mem, buf, -1, &r_cpu, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    x += 74;
-
-    // RAM metric driven dynamically by calibrated RulesConfig
-    COLORREF ram_col = (s.telemetry.ram_used_gb < s.ram_warn_gb) ? RGB(74, 222, 128)
-                     : (s.telemetry.ram_used_gb < s.ram_critical_gb) ? RGB(250, 204, 21)
-                     : RGB(248, 113, 113);
-    if (s.ram_is_flex_dual && s.ram_dual_channel_limit_gb > 1.0) {
-        const wchar_t* ch_tag = (s.telemetry.ram_used_gb < s.ram_dual_channel_limit_gb) ? L"Dual" : L"Single";
-        swprintf_s(buf, L"RAM %.1f/%.1fG (%s)", s.telemetry.ram_used_gb, s.telemetry.ram_total_gb, ch_tag);
+    if (is_vertical_edge(dock_edge_)) {
+        paint_hud_vertical(mem, client.right, client.bottom, s, font, small_font);
     } else {
-        double pct = s.telemetry.ram_used_pct;
-        if (pct <= 0.0 && s.telemetry.ram_total_gb > 0.0) {
-            pct = (s.telemetry.ram_used_gb / s.telemetry.ram_total_gb) * 100.0;
-        }
-        swprintf_s(buf, L"RAM %.1f/%.1fG (%.0f%%)", s.telemetry.ram_used_gb, s.telemetry.ram_total_gb, pct);
+        paint_hud_horizontal(mem, client.right, client.bottom, s, font);
     }
-    SetTextColor(mem, ram_col);
-    RECT r_ram = {x, 0, x + 162, kHudHeight};
-    DrawTextW(mem, buf, -1, &r_ram, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    x += 168;
-
-    // GPU metric (dynamic thermal threshold, vendor-neutral label)
-    COLORREF gpu_col = (s.telemetry.rtx_temp_c >= s.thermal_warn_c) ? RGB(248, 113, 113) : RGB(196, 181, 253);
-    if (s.telemetry.nvml_available) {
-        swprintf_s(buf, L"GPU %.0fC %.1f/%.1fG %.0fW",
-                   s.telemetry.rtx_temp_c,
-                   s.telemetry.rtx_vram_used_mb / 1024.0,
-                   s.telemetry.rtx_vram_total_mb / 1024.0,
-                   s.telemetry.rtx_power_w);
-    } else {
-        swprintf_s(buf, L"GPU N/A");
-    }
-    SetTextColor(mem, gpu_col);
-    RECT r_gpu = {x, 0, x + 196, kHudHeight};
-    DrawTextW(mem, buf, -1, &r_gpu, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    x += 202;
-
-    // 1-click quick action buttons with active mode highlights
-    bool gaming_on = (s.mode == OperatingMode::Gaming);
-    draw_pill(mem, {x, 5, x + 66, kHudHeight - 5},
-              gaming_on ? RGB(234, 88, 12) : RGB(38, 46, 60),
-              gaming_on ? RGB(255, 255, 255) : RGB(71, 85, 105),
-              L"Gaming",
-              gaming_on ? RGB(255, 255, 255) : RGB(253, 186, 116),
-              font, 1, BTN_GAME);
-    x += 72;
-
-    bool ai_on = (s.mode == OperatingMode::AiCoding);
-    draw_pill(mem, {x, 5, x + 44, kHudHeight - 5},
-              ai_on ? RGB(147, 51, 234) : RGB(38, 46, 60),
-              ai_on ? RGB(255, 255, 255) : RGB(71, 85, 105),
-              L"AI",
-              ai_on ? RGB(255, 255, 255) : RGB(216, 180, 254),
-              font, 2, BTN_AI);
-    x += 50;
-
-    bool trim_flashing = (win::now_epoch_ms() < trim_flash_until_ms_);
-    draw_pill(mem, {x, 5, x + 52, kHudHeight - 5},
-              trim_flashing ? RGB(22, 163, 74) : RGB(38, 46, 60),
-              trim_flashing ? RGB(134, 239, 172) : RGB(71, 85, 105),
-              trim_flashing ? L"OK \u2713" : L"Trim",
-              trim_flashing ? RGB(255, 255, 255) : RGB(134, 239, 172),
-              font, 3, BTN_TRIM);
-    x += 58;
-
-    draw_pill(mem, {x, 5, x + 58, kHudHeight - 5},
-              s.bg_paused ? RGB(180, 83, 9) : RGB(38, 46, 60),
-              s.bg_paused ? RGB(251, 191, 36) : RGB(71, 85, 105),
-              s.bg_paused ? L"Bg:ON" : L"Bg",
-              s.bg_paused ? RGB(255, 255, 255) : RGB(226, 232, 240),
-              font, 4, BTN_BG);
-    x += 66;
-
-    // Pending badge
-    wchar_t pbuf[32]{};
-    swprintf_s(pbuf, L"%zu!", s.pending_count);
-    COLORREF pbg = s.pending_count > 0 ? RGB(161, 98, 7) : RGB(30, 36, 46);
-    COLORREF pfg = s.pending_count > 0 ? RGB(254, 240, 138) : RGB(148, 163, 184);
-    draw_pill(mem, {x, 5, x + 44, kHudHeight - 5}, pbg, RGB(71, 85, 105), pbuf, pfg, font, 5, BTN_PENDING);
-    x += 50;
-
-    // Open UI button
-    draw_pill(mem, {x, 5, client.right - 8, kHudHeight - 5}, RGB(30, 64, 175), RGB(96, 165, 250), L"UI", RGB(248, 250, 252), font, 6, BTN_UI);
 
     SelectObject(mem, old_font);
     DeleteObject(font);
+    DeleteObject(small_font);
     BitBlt(hdc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY);
     SelectObject(mem, old_bmp);
     DeleteObject(bmp);
@@ -598,19 +916,133 @@ void TrayAndHud::handle_hud_click(int x, int y) {
     }
 }
 
+void TrayAndHud::apply_dock_geometry(HudDockEdge edge, int preferred_x, int preferred_y, bool notify) {
+    HWND hh = static_cast<HWND>(hud_hwnd_);
+    if (!hh || in_apply_geom_) return;
+    in_apply_geom_ = true;
+
+    bool auto_center = (preferred_x == -1 && preferred_y == -1);
+    HMONITOR mon = nullptr;
+    if (auto_center) {
+        if (hud_hwnd_ && IsWindowVisible(hh)) {
+            mon = MonitorFromWindow(hh, MONITOR_DEFAULTTONEAREST);
+        } else {
+            POINT origin{0, 0};
+            mon = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+        }
+    } else {
+        POINT pt{preferred_x, preferred_y};
+        mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    }
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) {
+        in_apply_geom_ = false;
+        return;
+    }
+
+    bool vert = is_vertical_edge(edge);
+    int w = scale_px(vert ? kHudVertWidth : kHudHorizWidth);
+    int h = scale_px(vert ? kHudVertHeight : kHudHorizHeight);
+    int margin = scale_px(6);
+    int radius = scale_px(10);
+
+    int min_x = mi.rcWork.left + margin;
+    int max_x = (std::max)(min_x, static_cast<int>(mi.rcWork.right) - w - margin);
+    int min_y = mi.rcWork.top + margin;
+    int max_y = (std::max)(min_y, static_cast<int>(mi.rcWork.bottom) - h - margin);
+
+    int x = min_x;
+    int y = min_y;
+    int work_w = static_cast<int>(mi.rcWork.right - mi.rcWork.left);
+    int work_h = static_cast<int>(mi.rcWork.bottom - mi.rcWork.top);
+
+    switch (edge) {
+        case HudDockEdge::Top:
+            y = min_y;
+            x = auto_center
+                    ? std::clamp(static_cast<int>(mi.rcWork.left) + (work_w - w) / 2, min_x, max_x)
+                    : std::clamp(preferred_x, min_x, max_x);
+            break;
+        case HudDockEdge::Bottom:
+            y = max_y;
+            x = auto_center
+                    ? std::clamp(static_cast<int>(mi.rcWork.left) + (work_w - w) / 2, min_x, max_x)
+                    : std::clamp(preferred_x, min_x, max_x);
+            break;
+        case HudDockEdge::Left:
+            x = min_x;
+            y = auto_center
+                    ? std::clamp(static_cast<int>(mi.rcWork.top) + (work_h - h) / 2, min_y, max_y)
+                    : std::clamp(preferred_y, min_y, max_y);
+            break;
+        case HudDockEdge::Right:
+            x = max_x;
+            y = auto_center
+                    ? std::clamp(static_cast<int>(mi.rcWork.top) + (work_h - h) / 2, min_y, max_y)
+                    : std::clamp(preferred_y, min_y, max_y);
+            break;
+        default:
+            y = min_y;
+            x = min_x;
+            break;
+    }
+
+    dock_edge_ = edge;
+    hud_w_ = w;
+    hud_h_ = h;
+
+    SetWindowPos(hh, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius, radius);
+    if (rgn) {
+        if (!SetWindowRgn(hh, rgn, TRUE)) {
+            DeleteObject(rgn);
+        }
+    }
+    InvalidateRect(hh, nullptr, FALSE);
+    in_apply_geom_ = false;
+
+    if (notify && cb_.on_hud_dock_changed) {
+        cb_.on_hud_dock_changed(dock_edge_to_string(edge), x, y);
+    }
+}
+
 void TrayAndHud::snap_hud_to_edge() {
     HWND hh = static_cast<HWND>(hud_hwnd_);
     if (!hh) return;
     RECT wr{};
     GetWindowRect(hh, &wr);
-    HMONITOR mon = MonitorFromWindow(hh, MONITOR_DEFAULTTONEAREST);
+
+    // Measure distance from cursor release point so dragging a 960px horizontal bar
+    // toward Left/Right edges rotates reliably on every resolution & DPI.
+    POINT pt{};
+    if (!GetCursorPos(&pt)) {
+        pt.x = (wr.left + wr.right) / 2;
+        pt.y = (wr.top + wr.bottom) / 2;
+    }
+
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     if (!GetMonitorInfoW(mon, &mi)) return;
-    int mid_y = (mi.rcWork.top + mi.rcWork.bottom) / 2;
-    int y = (wr.top < mid_y) ? (mi.rcWork.top + 6) : (mi.rcWork.bottom - kHudHeight - 6);
-    int x = std::clamp<int>(wr.left, mi.rcWork.left + 6, mi.rcWork.right - kHudWidth - 6);
-    SetWindowPos(hh, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+
+    int d_top = (std::max)(0, static_cast<int>(pt.y) - static_cast<int>(mi.rcWork.top));
+    int d_bottom = (std::max)(0, static_cast<int>(mi.rcWork.bottom) - static_cast<int>(pt.y));
+    int d_left = (std::max)(0, static_cast<int>(pt.x) - static_cast<int>(mi.rcWork.left));
+    int d_right = (std::max)(0, static_cast<int>(mi.rcWork.right) - static_cast<int>(pt.x));
+
+    HudDockEdge best = HudDockEdge::Top;
+    int best_d = d_top;
+    if (d_bottom < best_d) { best = HudDockEdge::Bottom; best_d = d_bottom; }
+    if (d_left < best_d) { best = HudDockEdge::Left; best_d = d_left; }
+    if (d_right < best_d) { best = HudDockEdge::Right; best_d = d_right; }
+
+    bool next_vert = is_vertical_edge(best);
+    int next_w = scale_px(next_vert ? kHudVertWidth : kHudHorizWidth);
+    int next_h = scale_px(next_vert ? kHudVertHeight : kHudHorizHeight);
+    int pref_x = (is_vertical_edge(dock_edge_) != next_vert) ? (pt.x - next_w / 2) : wr.left;
+    int pref_y = (is_vertical_edge(dock_edge_) != next_vert) ? (pt.y - next_h / 2) : wr.top;
+    apply_dock_geometry(best, pref_x, pref_y, true);
 }
 
 long long __stdcall TrayAndHud::tray_wnd_proc(void* hwnd_p, unsigned int msg, unsigned long long wp, long long lp) {
@@ -697,9 +1129,16 @@ long long __stdcall TrayAndHud::hud_wnd_proc(void* hwnd_p, unsigned int msg, uns
             if (self->hud_dragging_) {
                 POINT pt{};
                 GetCursorPos(&pt);
-                int nx = self->drag_win_x_ + (pt.x - self->drag_start_x_);
-                int ny = self->drag_win_y_ + (pt.y - self->drag_start_y_);
-                SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                int dx = pt.x - self->drag_start_x_;
+                int dy = pt.y - self->drag_start_y_;
+                if (!self->hud_drag_moved_ && (std::abs(dx) > 4 || std::abs(dy) > 4)) {
+                    self->hud_drag_moved_ = true;
+                }
+                if (self->hud_drag_moved_) {
+                    int nx = self->drag_win_x_ + dx;
+                    int ny = self->drag_win_y_ + dy;
+                    SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                }
             }
             return 0;
         case WM_MOUSELEAVE:
@@ -724,6 +1163,7 @@ long long __stdcall TrayAndHud::hud_wnd_proc(void* hwnd_p, unsigned int msg, uns
                 RECT wr{};
                 GetWindowRect(hwnd, &wr);
                 self->hud_dragging_ = true;
+                self->hud_drag_moved_ = false;
                 self->drag_start_x_ = pt.x;
                 self->drag_start_y_ = pt.y;
                 self->drag_win_x_ = wr.left;
@@ -734,11 +1174,45 @@ long long __stdcall TrayAndHud::hud_wnd_proc(void* hwnd_p, unsigned int msg, uns
         }
         case WM_LBUTTONUP:
             if (self->hud_dragging_) {
+                bool moved = self->hud_drag_moved_;
                 self->hud_dragging_ = false;
+                self->hud_drag_moved_ = false;
                 ReleaseCapture();
-                self->snap_hud_to_edge();
+                if (moved) {
+                    self->snap_hud_to_edge();
+                }
             }
             return 0;
+        case WM_CAPTURECHANGED:
+            self->hud_dragging_ = false;
+            self->hud_drag_moved_ = false;
+            return 0;
+        case WM_RBUTTONUP:
+            self->show_hud_context_menu();
+            return 0;
+        case WM_DISPLAYCHANGE: {
+            RECT wr{};
+            GetWindowRect(hwnd, &wr);
+            self->apply_dock_geometry(self->dock_edge_, wr.left, wr.top, false);
+            return 0;
+        }
+        case WM_DPICHANGED: {
+            if (self->hud_dragging_) return 0;
+            int px = 0;
+            int py = 0;
+            if (lp != 0) {
+                const RECT* suggested = reinterpret_cast<const RECT*>(lp);
+                px = suggested->left;
+                py = suggested->top;
+            } else {
+                RECT wr{};
+                GetWindowRect(hwnd, &wr);
+                px = wr.left;
+                py = wr.top;
+            }
+            self->apply_dock_geometry(self->dock_edge_, px, py, false);
+            return 0;
+        }
         default: break;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);

@@ -71,22 +71,43 @@ void render_panel_monitor(UiState& state, const UiSnapshotData& snap) {
     snap.rtx_vram_hist.copy_ordered(vram_arr);
     snap.igpu_hist.copy_ordered(igpu_arr);
 
-    float half_w = (ImGui::GetContentRegionAvail().x - 10.0f) * 0.5f;
-    if (half_w < 200.0f) half_w = 200.0f;
-    const float plot_h = 92.0f;
+    const float sc = (std::max)(1.0f, ImGui::GetFontSize() / 16.5f);
+    float half_w = (ImGui::GetContentRegionAvail().x - 10.0f * sc) * 0.5f;
+    if (half_w < 200.0f * sc) half_w = 200.0f * sc;
+    const float plot_h = 92.0f * sc;
 
     // Row 1: CPU & RAM
-    ImGui::BeginChild("CardCpu", ImVec2(half_w, 152.0f), ImGuiChildFlags_Borders);
-    ImGui::Text("CPU: %.1f%%  |  %.0f MHz", t.cpu_pct, t.cpu_mhz);
-    ImGui::SameLine();
-    draw_badge(t.is_fullscreen ? "[FULLSCREEN]" : "", colors::Orange);
+    ImGui::BeginChild("CardCpu", ImVec2(half_w, 152.0f * sc), ImGuiChildFlags_Borders);
+    ImGui::Text("CPU: %.1f%%  |  %.2f GHz", t.cpu_pct, t.cpu_mhz / 1000.0);
+    ImGui::SameLine(0.0f, 0.0f);
+    if (t.cpu_temp_available) {
+        ImGui::TextDisabled("  |  ");
+        ImGui::SameLine(0.0f, 0.0f);
+        ImGui::PushStyleColor(ImGuiCol_Text, cpu_temp_color(t.cpu_temp_c));
+        ImGui::Text("%.0f°C", t.cpu_temp_c);
+        ImGui::PopStyleColor();
+    } else {
+        ImGui::TextDisabled("  |  Temp N/A");
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", "Chỉ dùng cảm biến user-mode (không cài driver Ring-0 để an toàn Anti-Cheat)");
+        }
+    }
+    if (t.is_fullscreen) {
+        ImGui::SameLine();
+        draw_badge("[FULLSCREEN]", colors::Orange);
+    }
+    if (!t.cpu_name.empty()) {
+        ImGui::TextDisabled("%s  (%uC / %uT)", t.cpu_name.c_str(), t.cpu_physical_cores, t.cpu_logical_cores);
+    } else {
+        ImGui::TextDisabled("(%u luồng)", t.cpu_logical_cores);
+    }
     draw_simple_plot("##CpuPlot", cpu_arr.data(), static_cast<int>(kHistoryCap), 0.0f, 100.0f,
-                     colors::Cyan, ImVec2(half_w - 24.0f, plot_h));
+                     colors::Cyan, ImVec2(half_w - 24.0f * sc, plot_h - 14.0f * sc));
     ImGui::EndChild();
 
     ImGui::SameLine();
 
-    ImGui::BeginChild("CardRam", ImVec2(half_w, 152.0f), ImGuiChildFlags_Borders);
+    ImGui::BeginChild("CardRam", ImVec2(half_w, 152.0f * sc), ImGuiChildFlags_Borders);
     ImVec4 rc = ram_color(t.ram_used_gb, rules);
     double ram_pct = (t.ram_total_gb > 0.1) ? (t.ram_used_gb / t.ram_total_gb * 100.0) : 0.0;
     bool show_flex = rules.ram_is_flex_dual && rules.ram_dual_channel_limit_gb > 1.0;
@@ -112,26 +133,27 @@ void render_panel_monitor(UiState& state, const UiSnapshotData& snap) {
     }
     draw_plot_with_ref_line("##RamPlot", ram_arr.data(), static_cast<int>(kHistoryCap),
                             0.0f, ram_max, rc, ref_line, colors::Yellow, ram_ref_label,
-                            ImVec2(half_w - 24.0f, plot_h - 14.0f));
+                            ImVec2(half_w - 24.0f * sc, plot_h - 14.0f * sc));
     ImGui::EndChild();
 
     // Row 2: dGPU Temp/Power & VRAM/iGPU
-    ImGui::BeginChild("CardRtxThermal", ImVec2(half_w, 162.0f), ImGuiChildFlags_Borders);
+    ImGui::BeginChild("CardRtxThermal", ImVec2(half_w, 162.0f * sc), ImGuiChildFlags_Borders);
     if (t.nvml_available) {
         double tw = rules.thermal_warn_c > 40.0 ? rules.thermal_warn_c : 83.0;
         ImVec4 tc = (t.rtx_temp_c >= tw) ? colors::Red : (t.rtx_temp_c >= tw - 8.0 ? colors::Yellow : colors::Orange);
-        ImGui::Text("dGPU: %.0f°C  |  %.1f W  |  GPU %.0f%%", t.rtx_temp_c, t.rtx_power_w, t.rtx_gpu_util_pct);
+        const char* gpu_label = t.gpu_name.empty() ? "dGPU" : t.gpu_name.c_str();
+        ImGui::Text("%s: %.0f°C | %.1f W | GPU %.0f%%", gpu_label, t.rtx_temp_c, t.rtx_power_w, t.rtx_gpu_util_pct);
         char temp_ref_label[32]{};
         std::snprintf(temp_ref_label, sizeof(temp_ref_label), "%.0f°C", tw);
         draw_plot_with_ref_line("##RtxTempPlot", temp_arr.data(), static_cast<int>(kHistoryCap),
                                 20.0f, 100.0f, tc, static_cast<float>(tw), colors::Red, temp_ref_label,
-                                ImVec2(half_w - 24.0f, 64.0f));
+                                ImVec2(half_w - 24.0f * sc, 64.0f * sc));
         float pwr_peak = 60.0f;
         for (float pv : pwr_arr) {
             if (pv * 1.15f > pwr_peak) pwr_peak = pv * 1.15f;
         }
         draw_simple_plot("##RtxPwrPlot", pwr_arr.data(), static_cast<int>(kHistoryCap),
-                         0.0f, pwr_peak, colors::Yellow, ImVec2(half_w - 24.0f, 34.0f));
+                         0.0f, pwr_peak, colors::Yellow, ImVec2(half_w - 24.0f * sc, 34.0f * sc));
     } else {
         draw_badge("NVML không khả dụng (dGPU đang ngủ hoặc thiếu nvml.dll)", colors::TextMuted);
     }
@@ -139,25 +161,29 @@ void render_panel_monitor(UiState& state, const UiSnapshotData& snap) {
 
     ImGui::SameLine();
 
-    ImGui::BeginChild("CardVramIgpu", ImVec2(half_w, 162.0f), ImGuiChildFlags_Borders);
+    ImGui::BeginChild("CardVramIgpu", ImVec2(half_w, 162.0f * sc), ImGuiChildFlags_Borders);
     float vram_max = static_cast<float>(t.rtx_vram_total_mb > 100.0 ? t.rtx_vram_total_mb : 4096.0);
     ImGui::Text("VRAM: %.0f / %.0f MB  |  %u/%u MHz  |  P%u",
                 t.rtx_vram_used_mb, t.rtx_vram_total_mb,
                 t.rtx_gpu_clock_mhz, t.rtx_mem_clock_mhz, t.rtx_pstate);
     draw_simple_plot("##VramPlot", vram_arr.data(), static_cast<int>(kHistoryCap),
-                     0.0f, vram_max, colors::Purple, ImVec2(half_w - 24.0f, 52.0f));
+                     0.0f, vram_max, colors::Purple, ImVec2(half_w - 24.0f * sc, 52.0f * sc));
     ImGui::Text("iGPU: %.1f%%", t.igpu_util_pct);
     draw_simple_plot("##IgpuPlot", igpu_arr.data(), static_cast<int>(kHistoryCap),
-                     0.0f, 100.0f, colors::Green, ImVec2(half_w - 24.0f, 34.0f));
+                     0.0f, 100.0f, colors::Green, ImVec2(half_w - 24.0f * sc, 34.0f * sc));
     ImGui::EndChild();
 
     // Row 3: Clean 2-card summary row (Power/Local AI + SSD)
-    ImGui::BeginChild("CardPower", ImVec2(half_w, 118.0f), ImGuiChildFlags_Borders);
+    ImGui::BeginChild("CardPower", ImVec2(half_w, 118.0f * sc), ImGuiChildFlags_Borders);
     ImGui::TextUnformatted("Nguồn & Local AI");
     ImGui::Separator();
-    draw_badge(t.on_battery ? "Dùng PIN" : "Đang cắm sạc (AC)", t.on_battery ? colors::Yellow : colors::Green);
-    ImGui::SameLine();
-    ImGui::Text("%d%%", t.battery_pct);
+    if (!t.has_battery) {
+        draw_badge("Nguồn điện (PC / AC)", colors::Green);
+    } else {
+        draw_badge(t.on_battery ? "Dùng PIN" : "Đang cắm sạc (AC)", t.on_battery ? colors::Yellow : colors::Green);
+        ImGui::SameLine();
+        ImGui::Text("%d%%", t.battery_pct);
+    }
     ImGui::TextDisabled("Chế độ nguồn: %s", t.active_power_plan.empty() ? "N/A" : t.active_power_plan.c_str());
     if (t.ai_running) {
         ImGui::PushStyleColor(ImGuiCol_Text, colors::Purple);
@@ -170,7 +196,7 @@ void render_panel_monitor(UiState& state, const UiSnapshotData& snap) {
 
     ImGui::SameLine();
 
-    ImGui::BeginChild("CardDisk", ImVec2(half_w, 118.0f), ImGuiChildFlags_Borders);
+    ImGui::BeginChild("CardDisk", ImVec2(half_w, 118.0f * sc), ImGuiChildFlags_Borders);
     ImGui::TextUnformatted("Ổ cứng SSD");
     ImGui::Separator();
     if (t.disks.empty()) {
