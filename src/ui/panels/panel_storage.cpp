@@ -47,15 +47,17 @@ std::string pick_folder_dialog() {
     return out;
 }
 
-ImVec4 risk_color(const std::string& risk) {
-    if (risk == "safe") return colors::Green;
-    if (risk == "keep") return colors::Cyan;
+ImVec4 candidate_risk_color(const StorageCandidate& c) {
+    if (c.risk == "safe") return colors::Green;
+    if (c.risk == "keep") return colors::Cyan;
+    if (c.category == "search_hit") return colors::Cyan;
     return colors::Yellow;
 }
 
-const char* risk_label_vi(const std::string& risk) {
-    if (risk == "safe") return "An toàn";
-    if (risk == "keep") return "Nên giữ";
+const char* candidate_risk_label_vi(const StorageCandidate& c) {
+    if (c.risk == "safe") return "An toàn";
+    if (c.risk == "keep") return "Nên giữ";
+    if (c.category == "search_hit") return "Kết quả tìm";
     return "Xem xét";
 }
 
@@ -73,6 +75,7 @@ void render_panel_storage(UiState& state, const UiSnapshotData& snap) {
     static std::unordered_set<std::string> selected_ids;
     static std::vector<std::string> modal_paths;
     static uint64_t modal_bytes = 0;
+    static size_t modal_non_safe_count = 0;
 
     if (!snap.elevated_task_installed) {
         use_admin_mft = false;
@@ -87,7 +90,6 @@ void render_panel_storage(UiState& state, const UiSnapshotData& snap) {
     ImGui::TextDisabled("Không ghi chỉ mục lên ổ cứng | RAM giới hạn | Xóa luôn do người dùng xác nhận (mặc định Thùng rác)");
     ImGui::Separator();
 
-    // ---- Search Strip ----
     ImGui::BeginChild("StorageSearchStrip", ImVec2(0.0f, 84.0f), ImGuiChildFlags_Borders);
     ImGui::SetNextItemWidth(320.0f);
     bool enter_search = ImGui::InputTextWithHint(
@@ -142,7 +144,6 @@ void render_panel_storage(UiState& state, const UiSnapshotData& snap) {
     ImGui::DragFloat("##MinDupMb", &min_dup_mb, 1.0f, 0.1f, 5000.0f, "%.1f MB");
     ImGui::EndChild();
 
-    // ---- Cleanup Mode Buttons ----
     ImGui::BeginDisabled(busy);
     if (ImGui::Button("Quét rác nhanh", ImVec2(128.0f, 28.0f))) {
         StorageScanRequest req;
@@ -213,7 +214,6 @@ void render_panel_storage(UiState& state, const UiSnapshotData& snap) {
     }
     ImGui::EndDisabled();
 
-    // ---- Status / Progress Line ----
     if (st.running) {
         draw_badge("[ĐANG QUÉT...]", colors::Cyan);
     } else if (st.cancelled) {
@@ -232,7 +232,6 @@ void render_panel_storage(UiState& state, const UiSnapshotData& snap) {
                 static_cast<unsigned long long>(st.elapsed_ms),
                 st.used_admin_mft ? " | MFT Admin" : "");
 
-    // ---- Action Strip ----
     size_t sel_count = 0;
     uint64_t sel_bytes = 0;
     for (const auto& c : st.candidates) {
@@ -269,10 +268,12 @@ void render_panel_storage(UiState& state, const UiSnapshotData& snap) {
     if (ImGui::Button(del_btn.c_str(), ImVec2(248.0f, 26.0f))) {
         modal_paths.clear();
         modal_bytes = 0;
+        modal_non_safe_count = 0;
         for (const auto& c : st.candidates) {
             if (selected_ids.count(c.id)) {
                 modal_paths.push_back(c.path);
                 modal_bytes += c.size_bytes;
+                if (c.risk != "safe") ++modal_non_safe_count;
             }
         }
         confirm_permanent = false;
@@ -290,7 +291,6 @@ void render_panel_storage(UiState& state, const UiSnapshotData& snap) {
 
     ImGui::Separator();
 
-    // ---- View 1: Duplicate Groups ----
     if (view_mode == 1 && !st.duplicates.empty()) {
         ImGui::BeginChild("DupGroupsView", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None);
         for (size_t gi = 0; gi < st.duplicates.size(); ++gi) {
@@ -327,19 +327,18 @@ void render_panel_storage(UiState& state, const UiSnapshotData& snap) {
         }
         ImGui::EndChild();
     } else {
-        // ---- View 0: Virtualized ImGuiListClipper Results Table ----
         constexpr ImGuiTableFlags tflags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
                                            ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY |
                                            ImGuiTableFlags_SizingStretchProp;
         if (ImGui::BeginTable("StorageResultsTable", 8, tflags, ImVec2(0.0f, 0.0f))) {
             ImGui::TableSetupScrollFreeze(0, 1);
             ImGui::TableSetupColumn("Chọn", ImGuiTableColumnFlags_WidthFixed, 44.0f);
-            ImGui::TableSetupColumn("Mức độ", ImGuiTableColumnFlags_WidthFixed, 76.0f);
+            ImGui::TableSetupColumn("Mức độ", ImGuiTableColumnFlags_WidthFixed, 92.0f);
             ImGui::TableSetupColumn("Loại", ImGuiTableColumnFlags_WidthFixed, 96.0f);
             ImGui::TableSetupColumn("Đường dẫn", ImGuiTableColumnFlags_WidthStretch, 2.5f);
             ImGui::TableSetupColumn("Dung lượng", ImGuiTableColumnFlags_WidthFixed, 86.0f);
             ImGui::TableSetupColumn("Tuổi", ImGuiTableColumnFlags_WidthFixed, 54.0f);
-            ImGui::TableSetupColumn("Gợi ý AI", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+            ImGui::TableSetupColumn("Mô tả / Gợi ý", ImGuiTableColumnFlags_WidthStretch, 1.4f);
             ImGui::TableSetupColumn("Thao tác", ImGuiTableColumnFlags_WidthFixed, 86.0f);
             ImGui::TableHeadersRow();
 
@@ -359,7 +358,7 @@ void render_panel_storage(UiState& state, const UiSnapshotData& snap) {
                     }
 
                     ImGui::TableSetColumnIndex(1);
-                    draw_badge(risk_label_vi(c.risk), risk_color(c.risk));
+                    draw_badge(candidate_risk_label_vi(c), candidate_risk_color(c));
 
                     ImGui::TableSetColumnIndex(2);
                     ImGui::TextUnformatted(c.category.c_str());
@@ -400,7 +399,6 @@ void render_panel_storage(UiState& state, const UiSnapshotData& snap) {
         }
     }
 
-    // ---- Explicit Delete Confirmation Modal ----
     if (open_delete_modal) {
         ImGui::OpenPopup("Xác nhận xóa mục đã chọn");
         open_delete_modal = false;
@@ -408,6 +406,12 @@ void render_panel_storage(UiState& state, const UiSnapshotData& snap) {
 
     if (ImGui::BeginPopupModal("Xác nhận xóa mục đã chọn", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::Text("Bạn đã chọn %zu mục (tổng ~%s).", modal_paths.size(), format_size_mb(modal_bytes).c_str());
+        if (modal_non_safe_count > 0) {
+            ImGui::PushStyleColor(ImGuiCol_Text, colors::Yellow);
+            ImGui::Text("Lưu ý: có %zu mục mức Xem xét/Nên giữ — hãy kiểm tra kỹ đường dẫn trước khi xóa.",
+                        modal_non_safe_count);
+            ImGui::PopStyleColor();
+        }
         ImGui::TextDisabled("Mọi đường dẫn vẫn được SafetyGuard kiểm tra lại trước khi xóa.");
         ImGui::Separator();
 

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -109,7 +110,42 @@ inline std::wstring_view extension_lower_w(std::wstring_view basename) {
     return basename.substr(pos + 1);
 }
 
-// Early pruning in UTF-16 before entering expensive / protected system directories
+inline bool is_under_windows_dir_w(std::wstring_view full_path, std::wstring_view name) {
+    if (full_path.size() < name.size() + 8) return false;
+    std::wstring_view parent = full_path.substr(0, full_path.size() - name.size());
+    if (!parent.empty() && (parent.back() == L'\\' || parent.back() == L'/')) {
+        parent.remove_suffix(1);
+    }
+    return eq_ci_w(basename_w(parent), L"Windows");
+}
+
+inline bool name_in_list_ci_w(std::wstring_view val, const std::wstring_view* items, size_t count) {
+    if (val.empty()) return false;
+    for (size_t i = 0; i < count; ++i) {
+        if (eq_ci_w(val, items[i])) return true;
+    }
+    return false;
+}
+
+inline bool contains_path_segment_ci_w(std::wstring_view path, std::wstring_view segment) {
+    if (path.size() < segment.size() + 2) return false;
+    size_t limit = path.size() - (segment.size() + 2);
+    for (size_t i = 0; i <= limit; ++i) {
+        if (path[i] != L'\\' && path[i] != L'/') continue;
+        wchar_t after = path[i + 1 + segment.size()];
+        if (after != L'\\' && after != L'/') continue;
+        bool ok = true;
+        for (size_t j = 0; j < segment.size(); ++j) {
+            if (ascii_lower_w(path[i + 1 + j]) != ascii_lower_w(segment[j])) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
 inline bool should_prune_dir_w(std::wstring_view full_path, std::wstring_view name) {
     if (name.empty() || name == L"." || name == L"..") return true;
     if (eq_ci_w(name, L"$Recycle.Bin") ||
@@ -117,19 +153,81 @@ inline bool should_prune_dir_w(std::wstring_view full_path, std::wstring_view na
         eq_ci_w(name, L".git")) {
         return true;
     }
-    // Prune Windows\WinSxS and Windows\System32 (checked on full path suffix)
-    if (eq_ci_w(name, L"WinSxS") || eq_ci_w(name, L"System32")) {
-        if (full_path.size() >= name.size() + 8) {
-            std::wstring_view parent = full_path.substr(0, full_path.size() - name.size());
-            if (!parent.empty() && (parent.back() == L'\\' || parent.back() == L'/')) {
-                parent.remove_suffix(1);
-            }
-            if (eq_ci_w(basename_w(parent), L"Windows")) {
-                return true;
-            }
-        }
+    static constexpr std::wstring_view kWindowsPruned[] = {
+        L"WinSxS", L"System32", L"SysWOW64", L"Installer", L"servicing", L"SystemApps"
+    };
+    if (name_in_list_ci_w(name, kWindowsPruned, std::size(kWindowsPruned)) &&
+        is_under_windows_dir_w(full_path, name)) {
+        return true;
     }
     return false;
+}
+
+inline bool should_prune_user_cleanup_dir_w(std::wstring_view full_path, std::wstring_view name) {
+    if (should_prune_dir_w(full_path, name)) return true;
+    static constexpr std::wstring_view kUserCleanupPruned[] = {
+        L"Windows", L"Program Files", L"Program Files (x86)", L"ProgramData",
+        L"Recovery", L"Boot", L"MSOCache", L"AppData", L"WindowsApps",
+        L"node_modules", L".venv", L"venv", L"__pycache__",
+        L".gradle", L".cargo", L".rustup", L".m2",
+        L"steamapps", L"Epic Games", L"Riot Games",
+        L"Ubisoft Game Launcher", L"EA Games", L"Battle.net"
+    };
+    return name_in_list_ci_w(name, kUserCleanupPruned, std::size(kUserCleanupPruned));
+}
+
+inline bool is_system_or_app_binary_ext_w(std::wstring_view ext) {
+    static constexpr std::wstring_view kBinaryExts[] = {
+        L"dll", L"exe", L"sys", L"drv", L"ocx", L"cpl", L"mui", L"cat",
+        L"msi", L"msp", L"pak", L"ucas", L"utoc", L"vpk",
+        L"vhdx", L"vhd", L"vmdk", L"vdi",
+        L"dat", L"db", L"sqlite", L"sqlite3", L"ldb",
+        L"lib", L"obj", L"pdb", L"winmd"
+    };
+    return name_in_list_ci_w(ext, kBinaryExts, std::size(kBinaryExts));
+}
+
+inline bool is_installer_or_archive_ext_w(std::wstring_view ext) {
+    static constexpr std::wstring_view kInstallerExts[] = {
+        L"exe", L"msi", L"msix", L"appx",
+        L"zip", L"7z", L"rar", L"tar", L"gz", L"iso"
+    };
+    return name_in_list_ci_w(ext, kInstallerExts, std::size(kInstallerExts));
+}
+
+inline int duplicate_keeper_score_w(std::wstring_view path) {
+    int score = 0;
+    static constexpr std::wstring_view kPreferredDirs[] = {
+        L"documents", L"pictures", L"videos", L"music", L"desktop"
+    };
+    for (std::wstring_view seg : kPreferredDirs) {
+        if (contains_path_segment_ci_w(path, seg)) {
+            score += 30;
+            break;
+        }
+    }
+    if (contains_path_segment_ci_w(path, L"downloads") ||
+        contains_path_segment_ci_w(path, L"temp")) {
+        score -= 25;
+    }
+    std::wstring_view base = basename_w(path);
+    static constexpr std::wstring_view kCopyMarkers[] = {
+        L" (1)", L" (2)", L" (3)", L" - copy", L"_copy", L" copy"
+    };
+    for (std::wstring_view marker : kCopyMarkers) {
+        if (find_ci_w(base, marker) != std::wstring_view::npos) {
+            score -= 20;
+            break;
+        }
+    }
+    size_t depth = 0;
+    for (wchar_t c : path) {
+        if (c == L'\\' || c == L'/') ++depth;
+    }
+    if (depth > 6) {
+        score -= static_cast<int>(std::min<size_t>(depth - 6, 10));
+    }
+    return score;
 }
 
 struct ParsedToken {

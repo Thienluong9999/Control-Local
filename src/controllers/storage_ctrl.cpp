@@ -41,27 +41,62 @@ uint64_t compute_path_bytes(const std::wstring& path_w) {
     return total;
 }
 
-bool remove_tree_no_symlinks(const std::filesystem::path& p, std::string& err) {
-    std::error_code ec;
+constexpr uint64_t kTempMinAgeHours = 24;
+constexpr uint64_t kFiletimeTicksPerHour = 3600ULL * 10000000ULL;
+
+uint64_t filetime_to_u64(const FILETIME& ft) {
+    return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+}
+
+bool is_older_than_hours(const FILETIME& last_write, uint64_t now_100ns, uint64_t min_hours) {
+    uint64_t mtime = filetime_to_u64(last_write);
+    if (now_100ns <= mtime) return false;
+    return (now_100ns - mtime) >= (min_hours * kFiletimeTicksPerHour);
+}
+
+bool is_lock_win_err(DWORD err) {
+    return err == ERROR_SHARING_VIOLATION ||
+           err == ERROR_LOCK_VIOLATION ||
+           err == ERROR_ACCESS_DENIED;
+}
+
+bool is_file_locked_in_use(const std::wstring& path_w) {
+    HANDLE h = CreateFileW(path_w.c_str(), GENERIC_WRITE, 0, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return is_lock_win_err(GetLastError());
+    }
+    CloseHandle(h);
+    return false;
+}
+
+bool ends_with_ci(std::string_view text, std::string_view suffix) {
+    return text.size() >= suffix.size() &&
+           text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+bool remove_tree_no_symlinks(const std::filesystem::path& p, std::string& err, DWORD* out_win_err = nullptr) {
+    if (out_win_err) *out_win_err = ERROR_SUCCESS;
     DWORD attr = GetFileAttributesW(p.c_str());
-    if (attr == INVALID_FILE_ATTRIBUTES) return true; // already gone
+    if (attr == INVALID_FILE_ATTRIBUTES) return true;
     if (attr & FILE_ATTRIBUTE_REPARSE_POINT) {
         err = "Refused to delete reparse point";
         return false;
     }
     if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
         if (!DeleteFileW(p.c_str())) {
-            // Clear read-only attribute and retry once
+            DWORD first_code = GetLastError();
             SetFileAttributesW(p.c_str(), attr & ~FILE_ATTRIBUTE_READONLY);
             if (!DeleteFileW(p.c_str())) {
-                err = "DeleteFileW failed err=" + std::to_string(GetLastError());
+                DWORD code = GetLastError();
+                if (out_win_err) *out_win_err = is_lock_win_err(first_code) ? first_code : code;
+                err = "DeleteFileW failed err=" + std::to_string(code);
                 return false;
             }
         }
         return true;
     }
 
-    // Recursively delete children without following junctions/symlinks
     std::wstring pattern = p.wstring();
     if (!pattern.empty() && pattern.back() != L'\\') pattern.push_back(L'\\');
     pattern.push_back(L'*');
@@ -73,10 +108,8 @@ bool remove_tree_no_symlinks(const std::filesystem::path& p, std::string& err) {
         do {
             std::wstring_view name(ffd.cFileName);
             if (name == L"." || name == L"..") continue;
+            if (ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
             std::filesystem::path child = p / std::wstring(name);
-            if (ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
-                continue; // Never traverse or delete symlinks/junctions
-            }
             std::string child_err;
             remove_tree_no_symlinks(child, child_err);
         } while (FindNextFileW(hFind, &ffd));
@@ -86,34 +119,106 @@ bool remove_tree_no_symlinks(const std::filesystem::path& p, std::string& err) {
     if (!RemoveDirectoryW(p.c_str())) {
         SetFileAttributesW(p.c_str(), attr & ~FILE_ATTRIBUTE_READONLY);
         if (!RemoveDirectoryW(p.c_str())) {
-            err = "RemoveDirectoryW failed err=" + std::to_string(GetLastError());
+            DWORD code = GetLastError();
+            if (out_win_err) *out_win_err = code;
+            err = "RemoveDirectoryW failed err=" + std::to_string(code);
             return false;
         }
     }
     return true;
 }
 
+bool dir_has_recent_or_locked_file(const std::wstring& dir_w, bool age_guarded, uint64_t now_100ns, int depth = 0) {
+    if (depth > 8) return false;
+    std::wstring pat = dir_w;
+    if (!pat.empty() && pat.back() != L'\\') pat.push_back(L'\\');
+    pat.push_back(L'*');
+
+    WIN32_FIND_DATAW ffd{};
+    HANDLE hFind = FindFirstFileExW(pat.c_str(), FindExInfoBasic, &ffd,
+                                    FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (hFind == INVALID_HANDLE_VALUE) return false;
+
+    bool skip = false;
+    do {
+        std::wstring_view nm(ffd.cFileName);
+        if (nm == L"." || nm == L"..") continue;
+        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            skip = true;
+            break;
+        }
+        std::wstring child_w = dir_w;
+        if (!child_w.empty() && child_w.back() != L'\\') child_w.push_back(L'\\');
+        child_w.append(nm);
+        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (dir_has_recent_or_locked_file(child_w, age_guarded, now_100ns, depth + 1)) {
+                skip = true;
+                break;
+            }
+        } else {
+            if (age_guarded && !is_older_than_hours(ffd.ftLastWriteTime, now_100ns, kTempMinAgeHours)) {
+                skip = true;
+                break;
+            }
+            if (is_file_locked_in_use(child_w)) {
+                skip = true;
+                break;
+            }
+        }
+    } while (FindNextFileW(hFind, &ffd));
+    FindClose(hFind);
+    return skip;
+}
+
+std::string get_env_canonical_local(const wchar_t* name) {
+    DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);
+    if (needed <= 1) return {};
+    std::wstring buf(needed, L'\0');
+    DWORD got = GetEnvironmentVariableW(name, buf.data(), needed);
+    if (got == 0) return {};
+    buf.resize(got);
+    std::string c = win::canonical_path(win::wide_to_utf8(buf));
+    while (c.size() > 3 && c.back() == '\\') c.pop_back();
+    return c;
+}
+
+bool is_temp_age_guarded_dir(const std::string& raw_path) {
+    std::string c = win::canonical_path(raw_path);
+    while (c.size() > 3 && c.back() == '\\') c.pop_back();
+    if (ends_with_ci(c, "\\windows\\temp") ||
+        ends_with_ci(c, "\\appdata\\local\\temp") ||
+        ends_with_ci(c, "\\wer\\reportarchive") ||
+        ends_with_ci(c, "\\wer\\reportqueue")) {
+        return true;
+    }
+    std::string env_temp = get_env_canonical_local(L"TEMP");
+    return !env_temp.empty() && c == env_temp;
+}
+
 bool is_cache_container_dir(const std::string& raw_path) {
+    if (is_temp_age_guarded_dir(raw_path)) return true;
+
     std::string c = win::canonical_path(raw_path);
     while (c.size() > 3 && c.back() == '\\') c.pop_back();
     static constexpr const char* kSuffixes[] = {
-        "\\windows\\temp",
-        "\\appdata\\local\\temp",
-        "\\appdata\\local\\crashdumps",
-        "\\appdata\\local\\d3dscache",
-        "\\appdata\\local\\nvidia\\dxcache",
-        "\\appdata\\local\\pip\\cache",
-        "\\appdata\\local\\npm-cache",
-        "\\appdata\\roaming\\npm-cache",
-        "\\appdata\\local\\nuget\\v3-cache",
-        "\\appdata\\local\\yarn\\cache",
-        "\\user data\\default\\cache"
+        "\\cache\\cache_data",
+        "\\code cache",
+        "\\cache2\\entries",
+        "\\code\\cacheddata",
+        "\\wer\\reportarchive",
+        "\\wer\\reportqueue",
+        "\\crashdumps",
+        "\\d3dscache",
+        "\\nvidia\\dxcache",
+        "\\nvidia\\glcache",
+        "\\pip\\cache",
+        "\\npm-cache",
+        "\\nuget\\v3-cache",
+        "\\yarn\\cache",
+        "\\.gradle\\caches"
     };
     for (const char* s : kSuffixes) {
-        std::string_view sv(s);
-        if (c.size() >= sv.size() && c.compare(c.size() - sv.size(), sv.size(), sv) == 0) {
-            return true;
-        }
+        if (ends_with_ci(c, s)) return true;
     }
     return false;
 }
@@ -205,6 +310,7 @@ public:
             }
 
             int deleted = 0;
+            int skipped_locked = 0;
             int blocked = 0;
             int failed = 0;
             uint64_t freed_bytes = 0;
@@ -214,12 +320,17 @@ public:
                 std::wstring pw = win::utf8_to_wide(raw_p);
                 DWORD attr = GetFileAttributesW(pw.c_str());
 
-                // For well-known Temp/Cache container directories, clean children individually
-                // so the container stays intact and locked in-use files don't abort the entire folder.
+                // Clean cache container children individually so the container stays intact
+                // and recent/in-use entries are skipped cleanly.
                 if (attr != INVALID_FILE_ATTRIBUTES &&
                     (attr & FILE_ATTRIBUTE_DIRECTORY) &&
                     !(attr & FILE_ATTRIBUTE_REPARSE_POINT) &&
                     is_cache_container_dir(raw_p)) {
+                    bool age_guarded = is_temp_age_guarded_dir(raw_p);
+                    FILETIME now_ft{};
+                    GetSystemTimeAsFileTime(&now_ft);
+                    uint64_t now_100ns = filetime_to_u64(now_ft);
+
                     std::wstring pat = pw;
                     if (!pat.empty() && pat.back() != L'\\') pat.push_back(L'\\');
                     pat.push_back(L'*');
@@ -235,6 +346,7 @@ public:
                             if (!child_w.empty() && child_w.back() != L'\\') child_w.push_back(L'\\');
                             child_w.append(nm);
                             std::string child_utf8 = win::wide_to_utf8(child_w);
+
                             if (ctx_ && ctx_->is_path_safe_to_delete) {
                                 std::string reason;
                                 if (!ctx_->is_path_safe_to_delete(child_utf8, reason)) {
@@ -242,16 +354,38 @@ public:
                                     continue;
                                 }
                             }
+
+                            if (age_guarded && !is_older_than_hours(ffd.ftLastWriteTime, now_100ns, kTempMinAgeHours)) {
+                                ++skipped_locked;
+                                continue;
+                            }
+
+                            bool is_dir = (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                            if (!is_dir && is_file_locked_in_use(child_w)) {
+                                ++skipped_locked;
+                                continue;
+                            }
+                            if (is_dir && dir_has_recent_or_locked_file(child_w, age_guarded, now_100ns)) {
+                                ++skipped_locked;
+                                continue;
+                            }
+
                             uint64_t sz = compute_path_bytes(child_w);
                             std::string op_err;
-                            bool ok = permanent ? remove_tree_no_symlinks(std::filesystem::path(child_w), op_err)
-                                                : send_to_recycle_bin(child_w, op_err);
+                            DWORD win_err = ERROR_SUCCESS;
+                            bool ok = permanent
+                                ? remove_tree_no_symlinks(std::filesystem::path(child_w), op_err, &win_err)
+                                : send_to_recycle_bin(child_w, op_err);
                             if (ok) {
                                 ++deleted;
                                 freed_bytes += sz;
+                            } else if (permanent && is_lock_win_err(win_err)) {
+                                ++skipped_locked;
+                            } else if (!permanent && !is_dir && is_file_locked_in_use(child_w)) {
+                                ++skipped_locked;
                             } else {
                                 ++failed;
-                                if (first_err.empty()) first_err = "Skipped locked/failed item: " + child_utf8;
+                                if (first_err.empty()) first_err = "Failed item: " + child_utf8;
                             }
                         } while (FindNextFileW(hFind, &ffd));
                         FindClose(hFind);
@@ -287,13 +421,14 @@ public:
             oss << std::fixed;
             oss << (permanent ? "Permanent delete: " : "Moved to Recycle Bin: ")
                 << deleted << " item(s) (~" << freed_mb << " MB)";
+            if (skipped_locked > 0) oss << ", skipped " << skipped_locked << " active/recent item(s)";
             if (blocked > 0) oss << ", blocked=" << blocked;
             if (failed > 0) oss << ", failed=" << failed;
             if (!first_err.empty() && (blocked > 0 || failed > 0)) {
                 oss << " [" << first_err << "]";
             }
 
-            bool overall_ok = (deleted > 0 && failed == 0);
+            bool overall_ok = (deleted > 0 || (skipped_locked > 0 && blocked == 0 && failed == 0));
             return {overall_ok, false, "", oss.str(), ""};
         }
 

@@ -5,8 +5,10 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <unordered_set>
 
@@ -30,6 +32,75 @@ constexpr const char* kHardAntiCheatExact[] = {
 constexpr const char* kHardAntiCheatPrefixes[] = {
     "ace-guard"
 };
+
+std::string trim_trailing_slash(std::string s) {
+    while (s.size() > 3 && s.back() == '\\') s.pop_back();
+    return s;
+}
+
+std::string get_env_canonical(const wchar_t* name, std::string_view fallback = "") {
+    DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);
+    if (needed > 1) {
+        std::wstring buf(needed, L'\0');
+        DWORD got = GetEnvironmentVariableW(name, buf.data(), needed);
+        if (got > 0) {
+            buf.resize(got);
+            std::string c = win::canonical_path(win::wide_to_utf8(buf));
+            return trim_trailing_slash(std::move(c));
+        }
+    }
+    if (!fallback.empty()) {
+        return trim_trailing_slash(win::canonical_path(fallback));
+    }
+    return {};
+}
+
+bool ends_with_sv(std::string_view text, std::string_view suffix) {
+    return text.size() >= suffix.size() &&
+           text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+bool starts_with_sv(std::string_view text, std::string_view prefix) {
+    return text.size() >= prefix.size() &&
+           text.compare(0, prefix.size(), prefix) == 0;
+}
+
+std::string_view basename_view(std::string_view canon_path) {
+    size_t pos = canon_path.find_last_of('\\');
+    return (pos == std::string_view::npos) ? canon_path : canon_path.substr(pos + 1);
+}
+
+bool is_running_executable(std::string_view target_canon) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    bool matched = false;
+
+    if (Process32FirstW(snap, &pe)) {
+        wchar_t img_buf[MAX_PATH * 4]{};
+        do {
+            if (pe.th32ProcessID == 0 || pe.th32ProcessID == 4) continue;
+            // Read-only query flag (Anti-Cheat safe).
+            HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+            if (!proc) continue;
+            DWORD len = static_cast<DWORD>(std::size(img_buf));
+            if (QueryFullProcessImageNameW(proc, 0, img_buf, &len) && len > 0) {
+                std::string proc_canon = win::canonical_path(
+                    win::wide_to_utf8(std::wstring_view(img_buf, len)));
+                if (proc_canon == target_canon) {
+                    matched = true;
+                }
+            }
+            CloseHandle(proc);
+            if (matched) break;
+        } while (Process32NextW(snap, &pe));
+    }
+
+    CloseHandle(snap);
+    return matched;
+}
 
 } // namespace
 
@@ -94,14 +165,22 @@ bool SafetyGuard::is_path_safe_to_delete(std::string_view raw_path, std::string&
     }
 
     std::string raw_str(raw_path);
-    // Reject UNC and Win32 device paths upfront
     if (raw_str.size() >= 2 &&
         ((raw_str[0] == '\\' && raw_str[1] == '\\') || (raw_str[0] == '/' && raw_str[1] == '/'))) {
         out_reason = "UNC and device paths are blocked";
         return false;
     }
+
+    bool is_abs_drive_path = (raw_str.size() >= 3 &&
+                              std::isalpha(static_cast<unsigned char>(raw_str[0])) &&
+                              raw_str[1] == ':' &&
+                              (raw_str[2] == '\\' || raw_str[2] == '/'));
+    if (!is_abs_drive_path) {
+        out_reason = "Relative paths are blocked";
+        return false;
+    }
+
     if (raw_str.find("..") != std::string::npos) {
-        // Check explicit path traversal segment ("..", "\..\", "/../", trailing "\..")
         std::string norm_raw = raw_str;
         std::replace(norm_raw.begin(), norm_raw.end(), '/', '\\');
         if (norm_raw == ".." ||
@@ -119,7 +198,6 @@ bool SafetyGuard::is_path_safe_to_delete(std::string_view raw_path, std::string&
         return false;
     }
 
-    // Canonicalize via GetFullPathNameW
     DWORD needed = GetFullPathNameW(raw_w.c_str(), 0, nullptr, nullptr);
     if (needed == 0 || needed > 32768) {
         out_reason = "GetFullPathNameW failed";
@@ -133,48 +211,41 @@ bool SafetyGuard::is_path_safe_to_delete(std::string_view raw_path, std::string&
     }
     full_w.resize(got);
 
-    // Reject drive roots (e.g. "C:\", "D:\")
     if (full_w.size() <= 3 && full_w.size() >= 2 && full_w[1] == L':') {
         out_reason = "Drive roots cannot be deleted";
         return false;
     }
 
-    // Reject symlinks / junctions / reparse points
     DWORD attr = GetFileAttributesW(full_w.c_str());
     if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
         out_reason = "Symlinks/junctions (reparse points) are blocked";
         return false;
     }
 
-    std::string canon = win::canonical_path(win::wide_to_utf8(full_w));
-    while (canon.size() > 3 && canon.back() == '\\') canon.pop_back();
+    std::string canon = trim_trailing_slash(win::canonical_path(win::wide_to_utf8(full_w)));
     if (canon.size() <= 3 && canon.size() >= 2 && canon[1] == ':') {
         out_reason = "Drive roots cannot be deleted";
         return false;
     }
 
     auto under_prefix = [&](std::string_view prefix) {
+        if (prefix.empty()) return false;
         if (canon == prefix) return true;
-        if (canon.size() > prefix.size() &&
-            canon.compare(0, prefix.size(), prefix) == 0 &&
-            canon[prefix.size()] == '\\') {
-            return true;
-        }
-        return false;
+        return canon.size() > prefix.size() &&
+               canon.compare(0, prefix.size(), prefix) == 0 &&
+               canon[prefix.size()] == '\\';
     };
 
     auto has_segment = [&](std::string_view seg) {
         std::string needle = "\\" + std::string(seg) + "\\";
         if (canon.find(needle) != std::string::npos) return true;
         std::string tail = "\\" + std::string(seg);
-        if (canon.size() >= tail.size() && canon.compare(canon.size() - tail.size(), tail.size(), tail) == 0) return true;
-        return false;
+        return ends_with_sv(canon, tail);
     };
 
-    // Windows directory: block everything EXCEPT items strictly inside <win>\Temp\...
-    std::string win_dir = "c:\\windows";
+    std::string win_dir = get_env_canonical(L"WINDIR", "C:\\Windows");
     if (under_prefix(win_dir)) {
-        std::string win_temp = "c:\\windows\\temp";
+        std::string win_temp = win_dir + "\\temp";
         bool inside_win_temp = (canon.size() > win_temp.size() + 1 &&
                                 canon.compare(0, win_temp.size() + 1, win_temp + "\\") == 0);
         if (!inside_win_temp) {
@@ -183,17 +254,87 @@ bool SafetyGuard::is_path_safe_to_delete(std::string_view raw_path, std::string&
         }
     }
 
-    static constexpr const char* kProtectedPrefixes[] = {
-        "c:\\program files",
-        "c:\\program files (x86)",
-        "c:\\programdata\\microsoft",
-        "c:\\recovery",
-        "c:\\boot"
+    std::string sys_drive = get_env_canonical(L"SystemDrive", "C:");
+    while (!sys_drive.empty() && sys_drive.back() == '\\') sys_drive.pop_back();
+    static constexpr const char* kSystemRootSuffixes[] = {
+        "\\program files",
+        "\\program files (x86)",
+        "\\programdata",
+        "\\recovery",
+        "\\boot",
+        "\\msocache",
+        "\\perflogs"
     };
-    for (const char* pref : kProtectedPrefixes) {
-        if (under_prefix(pref)) {
-            out_reason = std::string("Protected system path: ") + pref;
+    for (const char* suffix : kSystemRootSuffixes) {
+        std::string protected_root = sys_drive + suffix;
+        if (under_prefix(protected_root)) {
+            out_reason = "Protected system path: " + protected_root;
             return false;
+        }
+    }
+
+    std::string user_profile = get_env_canonical(L"USERPROFILE");
+    std::string local_appdata = get_env_canonical(L"LOCALAPPDATA");
+    std::string roaming_appdata = get_env_canonical(L"APPDATA");
+
+    // Block exact top-level personal roots while keeping individual files inside deletable.
+    if (!user_profile.empty()) {
+        static constexpr const char* kPersonalRoots[] = {
+            "",
+            "\\desktop",
+            "\\documents",
+            "\\downloads",
+            "\\pictures",
+            "\\videos",
+            "\\music",
+            "\\appdata",
+            "\\appdata\\local",
+            "\\appdata\\roaming",
+            "\\onedrive"
+        };
+        for (const char* rel : kPersonalRoots) {
+            std::string root_path = user_profile + rel;
+            if (canon == root_path) {
+                out_reason = "Top-level personal root directory cannot be deleted";
+                return false;
+            }
+        }
+    }
+    if ((!local_appdata.empty() && canon == local_appdata) ||
+        (!roaming_appdata.empty() && canon == roaming_appdata)) {
+        out_reason = "Top-level AppData root directory cannot be deleted";
+        return false;
+    }
+
+    if (!local_appdata.empty()) {
+        static constexpr const char* kLocalAppDataTrees[] = {
+            "\\programs",
+            "\\packages",
+            "\\microsoft\\windowsapps",
+            "\\microsoft\\credentials",
+            "\\microsoft\\vault"
+        };
+        for (const char* rel : kLocalAppDataTrees) {
+            std::string tree = local_appdata + rel;
+            if (under_prefix(tree)) {
+                out_reason = "Protected application/credential path: " + tree;
+                return false;
+            }
+        }
+    }
+
+    if (!roaming_appdata.empty()) {
+        static constexpr const char* kRoamingAppDataTrees[] = {
+            "\\microsoft\\protect",
+            "\\microsoft\\credentials",
+            "\\microsoft\\windows\\start menu"
+        };
+        for (const char* rel : kRoamingAppDataTrees) {
+            std::string tree = roaming_appdata + rel;
+            if (under_prefix(tree)) {
+                out_reason = "Protected DPAPI/credential/Start Menu path: " + tree;
+                return false;
+            }
         }
     }
 
@@ -203,7 +344,9 @@ bool SafetyGuard::is_path_safe_to_delete(std::string_view raw_path, std::string&
         ".ssh",
         ".gnupg",
         ".aws",
-        ".git"
+        ".git",
+        ".kube",
+        ".docker"
     };
     for (const char* seg : kProtectedSegments) {
         if (has_segment(seg)) {
@@ -212,15 +355,52 @@ bool SafetyGuard::is_path_safe_to_delete(std::string_view raw_path, std::string&
         }
     }
 
-    // Protect Control Local's own installation directory
-    std::string own_root = win::canonical_path(win::project_root().string());
-    while (own_root.size() > 3 && own_root.back() == '\\') own_root.pop_back();
+    std::string_view base = basename_view(canon);
+    static constexpr const char* kProtectedFiles[] = {
+        "hiberfil.sys",
+        "pagefile.sys",
+        "swapfile.sys",
+        "bootmgr",
+        "desktop.ini",
+        ".env"
+    };
+    for (const char* fname : kProtectedFiles) {
+        if (base == fname) {
+            out_reason = std::string("Protected critical file: ") + fname;
+            return false;
+        }
+    }
+
+    static constexpr const char* kProtectedFilePrefixes[] = {
+        "ntuser.dat",
+        "usrclass.dat"
+    };
+    for (const char* pref : kProtectedFilePrefixes) {
+        if (starts_with_sv(base, pref)) {
+            out_reason = std::string("Protected registry hive file: ") + pref;
+            return false;
+        }
+    }
+
+    static constexpr const char* kProtectedDiskExts[] = {
+        ".vhdx",
+        ".vhd",
+        ".vmdk",
+        ".vdi"
+    };
+    for (const char* ext : kProtectedDiskExts) {
+        if (ends_with_sv(base, ext)) {
+            out_reason = std::string("Protected virtual disk image: ") + ext;
+            return false;
+        }
+    }
+
+    std::string own_root = trim_trailing_slash(win::canonical_path(win::project_root().string()));
     if (!own_root.empty() && under_prefix(own_root)) {
         out_reason = "Control Local directory is protected";
         return false;
     }
 
-    // Protect the active running executable (this binary)
     wchar_t self_buf[MAX_PATH * 4]{};
     DWORD self_len = GetModuleFileNameW(nullptr, self_buf, static_cast<DWORD>(std::size(self_buf)));
     if (self_len > 0) {
@@ -231,7 +411,11 @@ bool SafetyGuard::is_path_safe_to_delete(std::string_view raw_path, std::string&
         }
     }
 
-    // Protect user_pinned app paths
+    if (ends_with_sv(base, ".exe") && is_running_executable(canon)) {
+        out_reason = "Executable belongs to a currently running process";
+        return false;
+    }
+
     if (profiler_) {
         auto profiles = profiler_->list_all();
         for (const auto& p : profiles) {

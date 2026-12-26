@@ -130,5 +130,8 @@ nvidia-smi --query-gpu=memory.used,memory.free,utilization.gpu --format=csv
    - `src/elevated/main_elevated.cpp` MUST contain zero user file-deletion APIs.
    - `storage/delete_paths` MUST reject any `origin != "user"` and validate every canonical path via `SafetyGuard::is_path_safe_to_delete()`.
    - Permanent deletion MUST require both `permanent: true` and `confirm_permanent: true`.
-4. **Public Repository Hygiene:** Never commit personal paths, local overrides (`config/rules.local.json`, `config/ai_profiles.local.json`), logs (`logs/`), runtime state (`data/`), or machine-specific hardware/app names.
-5. **Compiler Discipline:** Build with `/W4 /permissive- /utf-8` on MSVC C++20 and keep warnings at zero.
+4. **Storage Safety Allowlist & Scope Isolation (Non-Negotiable):**
+   - Only the deterministic C++ Verified Junk allowlist may assign `risk == "safe"`. Local AI (`apply_ai_advice`) may explain items or downgrade to `"keep"`, and MUST NEVER promote a non-`"safe"` candidate to `"safe"`.
+   - Default `duplicates` and `large_files` cleanup scans MUST NOT traverse OS/app/game install directories (`should_prune_user_cleanup_dir_w()`) and `duplicates` MUST exclude binary/system/VM extensions (`is_system_or_app_binary_ext_w()`).
+5. **Public Repository Hygiene:** Never commit personal paths, local overrides (`config/rules.local.json`, `config/ai_profiles.local.json`), logs (`logs/`), runtime state (`data/`), or machine-specific hardware/app names.
+6. **Compiler & Clean-Code Discipline:** Build with `/W4 /permissive- /utf-8` on MSVC C++20 and keep warnings at zero. Keep comments concise and free of decorative `====` / `----` divider banners.

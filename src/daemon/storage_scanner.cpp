@@ -34,9 +34,11 @@ int StorageScanner::kSessionCacheTtlSec = 30;
 
 namespace {
 
-constexpr uint64_t kPartialHashChunk = 16 * 1024; // 16 KB head + 16 KB tail = max 32 KB read
+constexpr uint64_t kPartialHashChunk = 16 * 1024;
 constexpr size_t kSha256BufSize = 256 * 1024;
+constexpr uint64_t kTicksPerHour = 36000000000ULL;
 constexpr uint64_t kTicksPerDay = 864000000000ULL;
+constexpr uint64_t kMinStaleDownloadBytes = 5ULL * 1024 * 1024;
 
 uint64_t filetime_to_u64(const FILETIME& ft) {
     return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
@@ -48,9 +50,35 @@ uint64_t now_filetime_u64() {
     return filetime_to_u64(ft);
 }
 
+int age_hours_from_ft(uint64_t mtime_u64, uint64_t now_u64) {
+    if (mtime_u64 == 0 || mtime_u64 >= now_u64) return 0;
+    return static_cast<int>((now_u64 - mtime_u64) / kTicksPerHour);
+}
+
 int age_days_from_ft(uint64_t mtime_u64, uint64_t now_u64) {
     if (mtime_u64 == 0 || mtime_u64 >= now_u64) return 0;
     return static_cast<int>((now_u64 - mtime_u64) / kTicksPerDay);
+}
+
+// Exclusive write open detects files actively held by running apps/installers.
+bool is_file_locked_in_use(const std::wstring& path) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        return err == ERROR_SHARING_VIOLATION ||
+               err == ERROR_LOCK_VIOLATION ||
+               err == ERROR_ACCESS_DENIED;
+    }
+    CloseHandle(h);
+    return false;
+}
+
+bool is_critical_binary_ext_w(std::wstring_view ext) {
+    static constexpr std::wstring_view kCritical[] = {
+        L"dll", L"sys", L"drv", L"vhdx", L"vhd", L"vmdk", L"vdi"
+    };
+    return storage_match::name_in_list_ci_w(ext, kCritical, std::size(kCritical));
 }
 
 void fnv1a_update(uint64_t& h, const uint8_t* data, size_t len) {
@@ -190,17 +218,94 @@ struct WorkQueue {
     }
 };
 
-struct JunkTarget {
+struct VerifiedJunkRule {
     std::wstring path;
-    std::string group_label;
+    std::string label;
+    std::string description;
     std::string category;
     std::string risk;
+    int min_age_hours = 0;
     bool stale_only = false;
     int stale_days = 30;
 };
 
-std::vector<JunkTarget> build_quick_junk_targets(int stale_days) {
-    std::vector<JunkTarget> out;
+bool is_real_dir_w(const std::wstring& path) {
+    if (path.empty()) return false;
+    DWORD attr = GetFileAttributesW(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES &&
+           (attr & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+           (attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+}
+
+void push_rule_if_exists(std::vector<VerifiedJunkRule>& out,
+                         const std::wstring& path,
+                         const char* label,
+                         const char* description,
+                         const char* category,
+                         const char* risk,
+                         int min_age_hours,
+                         bool stale_only = false,
+                         int stale_days = 30) {
+    if (!is_real_dir_w(path)) return;
+    out.push_back({normalize_root_w(path), label, description, category, risk,
+                   min_age_hours, stale_only, stale_days});
+}
+
+void add_chromium_profile_caches(std::vector<VerifiedJunkRule>& out,
+                                 const std::wstring& user_data_dir,
+                                 const char* browser_name) {
+    if (!is_real_dir_w(user_data_dir)) return;
+    std::wstring pattern = join_path_w(user_data_dir, L"*");
+    WIN32_FIND_DATAW ffd{};
+    HANDLE hFind = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &ffd,
+                                    FindExSearchLimitToDirectories, nullptr, 0);
+    if (hFind == INVALID_HANDLE_VALUE) return;
+
+    const std::string desc = "Cache trình duyệt, không mất mật khẩu/bookmark";
+    do {
+        std::wstring_view name(ffd.cFileName);
+        if (!(ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        if (!storage_match::eq_ci_w(name, L"Default") &&
+            !storage_match::starts_with_ci_w(name, L"Profile ")) {
+            continue;
+        }
+        std::wstring prof = join_path_w(user_data_dir, name);
+        std::string label_base = std::string(browser_name) + " Cache (" + win::wide_to_utf8(name) + ")";
+        push_rule_if_exists(out, join_path_w(prof, L"Cache\\Cache_Data"),
+                            label_base.c_str(), desc.c_str(), "temp_cache", "safe", 0);
+        std::string code_label = std::string(browser_name) + " Code Cache (" + win::wide_to_utf8(name) + ")";
+        push_rule_if_exists(out, join_path_w(prof, L"Code Cache"),
+                            code_label.c_str(), desc.c_str(), "temp_cache", "safe", 0);
+    } while (FindNextFileW(hFind, &ffd));
+    FindClose(hFind);
+}
+
+void add_firefox_profile_caches(std::vector<VerifiedJunkRule>& out,
+                                const std::wstring& profiles_dir) {
+    if (!is_real_dir_w(profiles_dir)) return;
+    std::wstring pattern = join_path_w(profiles_dir, L"*");
+    WIN32_FIND_DATAW ffd{};
+    HANDLE hFind = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &ffd,
+                                    FindExSearchLimitToDirectories, nullptr, 0);
+    if (hFind == INVALID_HANDLE_VALUE) return;
+
+    do {
+        std::wstring_view name(ffd.cFileName);
+        if (name == L"." || name == L"..") continue;
+        if (!(ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        std::wstring cache_dir = join_path_w(join_path_w(profiles_dir, name), L"cache2\\entries");
+        std::string label = "Firefox Cache (" + win::wide_to_utf8(name) + ")";
+        push_rule_if_exists(out, cache_dir, label.c_str(),
+                            "Cache trình duyệt, không mất mật khẩu/bookmark",
+                            "temp_cache", "safe", 0);
+    } while (FindNextFileW(hFind, &ffd));
+    FindClose(hFind);
+}
+
+std::vector<VerifiedJunkRule> build_verified_junk_rules(int stale_days) {
+    std::vector<VerifiedJunkRule> out;
     std::wstring local = get_env_w(L"LOCALAPPDATA");
     std::wstring roaming = get_env_w(L"APPDATA");
     std::wstring user = get_env_w(L"USERPROFILE");
@@ -208,53 +313,97 @@ std::vector<JunkTarget> build_quick_junk_targets(int stale_days) {
     std::wstring windir = get_env_w(L"WINDIR");
     if (windir.empty()) windir = L"C:\\Windows";
 
-    auto add_if_exists = [&](const std::wstring& p, const char* label, const char* cat, const char* risk, bool stale = false) {
-        if (p.empty()) return;
-        DWORD attr = GetFileAttributesW(p.c_str());
-        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) && !(attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
-            out.push_back({normalize_root_w(p), label, cat, risk, stale, stale_days});
-        }
-    };
-
-    if (!temp.empty()) add_if_exists(temp, "User Temp", "temp_cache", "safe");
-    add_if_exists(windir + L"\\Temp", "Windows Temp", "temp_cache", "safe");
-    add_if_exists(windir + L"\\SoftwareDistribution\\Download", "Windows Update Cache", "temp_cache", "review");
+    push_rule_if_exists(out, temp, "User Temp (>24h)",
+                        "File tạm >24h, tự tạo lại (bỏ file đang dùng)",
+                        "temp_cache", "safe", 24);
+    push_rule_if_exists(out, windir + L"\\Temp", "Windows Temp (>24h)",
+                        "File tạm hệ thống >24h (bỏ file đang dùng)",
+                        "temp_cache", "safe", 24);
 
     if (!local.empty()) {
-        add_if_exists(local + L"\\Temp", "LocalAppData Temp", "temp_cache", "safe");
-        add_if_exists(local + L"\\CrashDumps", "Crash Dumps", "temp_cache", "safe");
-        add_if_exists(local + L"\\pip\\cache", "pip Cache", "dev_cache", "safe");
-        add_if_exists(local + L"\\npm-cache", "npm Cache", "dev_cache", "safe");
-        add_if_exists(local + L"\\NuGet\\v3-cache", "NuGet Cache", "dev_cache", "safe");
-        add_if_exists(local + L"\\Yarn\\Cache", "Yarn Cache", "dev_cache", "safe");
-        add_if_exists(local + L"\\pnpm\\store", "pnpm Store", "dev_cache", "review");
-        add_if_exists(local + L"\\Google\\Chrome\\User Data\\Default\\Cache", "Chrome Cache", "temp_cache", "safe");
-        add_if_exists(local + L"\\Microsoft\\Edge\\User Data\\Default\\Cache", "Edge Cache", "temp_cache", "safe");
-        add_if_exists(local + L"\\D3DSCache", "DirectX Shader Cache", "temp_cache", "review");
-        add_if_exists(local + L"\\NVIDIA\\DXCache", "NVIDIA DX Cache", "temp_cache", "review");
-    }
-    if (!roaming.empty()) {
-        add_if_exists(roaming + L"\\npm-cache", "npm Cache (Roaming)", "dev_cache", "safe");
-    }
-    if (!user.empty()) {
-        add_if_exists(user + L"\\.cache", "User .cache", "dev_cache", "review");
-        add_if_exists(user + L"\\.gradle\\caches", "Gradle Cache", "dev_cache", "review");
-        add_if_exists(user + L"\\Downloads", "Old Downloads", "old_download", "review", true);
+        push_rule_if_exists(out, local + L"\\Temp", "LocalAppData Temp (>24h)",
+                            "File tạm >24h, tự tạo lại (bỏ file đang dùng)",
+                            "temp_cache", "safe", 24);
+        push_rule_if_exists(out, local + L"\\CrashDumps", "Windows Crash Dumps",
+                            "File báo cáo lỗi (.dmp) cũ sau sự cố app",
+                            "temp_cache", "safe", 0);
+        push_rule_if_exists(out, local + L"\\Microsoft\\Windows\\WER\\ReportArchive",
+                            "WER ReportArchive",
+                            "Nhật ký gửi lỗi Windows cũ, không ảnh hưởng hệ thống",
+                            "temp_cache", "safe", 24);
+        push_rule_if_exists(out, local + L"\\Microsoft\\Windows\\WER\\ReportQueue",
+                            "WER ReportQueue",
+                            "Nhật ký gửi lỗi Windows cũ, không ảnh hưởng hệ thống",
+                            "temp_cache", "safe", 24);
+
+        add_chromium_profile_caches(out, local + L"\\Google\\Chrome\\User Data", "Chrome");
+        add_chromium_profile_caches(out, local + L"\\Microsoft\\Edge\\User Data", "Edge");
+        add_chromium_profile_caches(out, local + L"\\BraveSoftware\\Brave-Browser\\User Data", "Brave");
+        add_firefox_profile_caches(out, local + L"\\Mozilla\\Firefox\\Profiles");
+
+        push_rule_if_exists(out, local + L"\\pip\\cache", "pip Cache",
+                            "Cache gói Python đã tải, cài lại sẽ tự tải",
+                            "dev_cache", "safe", 0);
+        push_rule_if_exists(out, local + L"\\npm-cache", "npm Cache",
+                            "Cache gói Node đã tải, cài lại sẽ tự tải",
+                            "dev_cache", "safe", 0);
+        push_rule_if_exists(out, local + L"\\NuGet\\v3-cache", "NuGet Cache",
+                            "Cache gói .NET đã tải, restore sẽ tự tải",
+                            "dev_cache", "safe", 0);
+        push_rule_if_exists(out, local + L"\\Yarn\\Cache", "Yarn Cache",
+                            "Cache gói Yarn đã tải, cài lại sẽ tự tải",
+                            "dev_cache", "safe", 0);
+
+        push_rule_if_exists(out, local + L"\\D3DSCache", "DirectX Shader Cache",
+                            "Game sẽ biên dịch lại shader ở lần mở đầu",
+                            "temp_cache", "review", 0);
+        push_rule_if_exists(out, local + L"\\NVIDIA\\DXCache", "NVIDIA DX Shader Cache",
+                            "Game sẽ biên dịch lại shader ở lần mở đầu",
+                            "temp_cache", "review", 0);
+        push_rule_if_exists(out, local + L"\\NVIDIA\\GLCache", "NVIDIA GL Shader Cache",
+                            "Game sẽ biên dịch lại shader ở lần mở đầu",
+                            "temp_cache", "review", 0);
     }
 
-    // Deduplicate canonical paths
+    if (!roaming.empty()) {
+        push_rule_if_exists(out, roaming + L"\\discord\\Cache\\Cache_Data", "Discord Cache",
+                            "Cache giao diện tạm, tự tải lại, không mất đăng nhập",
+                            "temp_cache", "safe", 0);
+        push_rule_if_exists(out, roaming + L"\\Code\\Cache\\Cache_Data", "VS Code Cache",
+                            "Cache giao diện tạm, tự tải lại, không mất cấu hình",
+                            "temp_cache", "safe", 0);
+        push_rule_if_exists(out, roaming + L"\\Code\\CachedData", "VS Code CachedData",
+                            "Cache biên dịch tạm của VS Code, tự tạo lại",
+                            "temp_cache", "safe", 0);
+        push_rule_if_exists(out, roaming + L"\\npm-cache", "npm Cache (Roaming)",
+                            "Cache gói Node đã tải, cài lại sẽ tự tải",
+                            "dev_cache", "safe", 0);
+    }
+
+    if (!user.empty()) {
+        push_rule_if_exists(out, user + L"\\.gradle\\caches", "Gradle Cache",
+                            "Gradle sẽ tải lại thư viện khi build lần sau",
+                            "dev_cache", "review", 0);
+        push_rule_if_exists(out, user + L"\\Downloads", "Downloads Installers",
+                            "Bộ cài/file nén cũ trong Downloads, kiểm tra trước khi xóa",
+                            "old_download", "review", 0, true, stale_days);
+    }
+
     std::unordered_set<std::string> seen;
-    std::vector<JunkTarget> uniq;
-    for (auto& t : out) {
-        std::string key = win::canonical_path(win::wide_to_utf8(t.path));
-        if (seen.insert(key).second) uniq.push_back(std::move(t));
+    std::vector<VerifiedJunkRule> uniq;
+    uniq.reserve(out.size());
+    for (auto& r : out) {
+        std::string key = win::canonical_path(win::wide_to_utf8(r.path));
+        if (seen.insert(key).second) uniq.push_back(std::move(r));
     }
     return uniq;
 }
 
 void measure_folder_parallel(const std::wstring& root_dir,
+                             int min_age_hours,
                              bool collect_stale_files,
                              int stale_days,
+                             const std::string& stale_description,
                              uint64_t now_ft,
                              std::atomic<bool>& cancel,
                              uint64_t& out_bytes,
@@ -306,40 +455,53 @@ void measure_folder_parallel(const std::wstring& root_dir,
                         ++local_dirs;
                         sub_batch.push_back(std::move(child));
                         if (sub_batch.size() >= 32) wq.push_batch(sub_batch);
-                    } else {
-                        uint64_t sz = (static_cast<uint64_t>(ffd.nFileSizeHigh) << 32) | ffd.nFileSizeLow;
-                        int age = age_days_from_ft(filetime_to_u64(ffd.ftLastWriteTime), now_ft);
-                        local_bytes += sz;
-                        ++local_files;
-                        if (age > local_max_age) local_max_age = age;
+                        continue;
+                    }
 
-                        if (collect_stale_files && age >= stale_days && sz >= (1024 * 1024)) {
+                    uint64_t sz = (static_cast<uint64_t>(ffd.nFileSizeHigh) << 32) | ffd.nFileSizeLow;
+                    uint64_t mt = filetime_to_u64(ffd.ftLastWriteTime);
+                    int age = age_days_from_ft(mt, now_ft);
+                    std::wstring_view ext = storage_match::extension_lower_w(name);
+
+                    if (collect_stale_files) {
+                        ++local_files;
+                        if (age >= stale_days && sz >= kMinStaleDownloadBytes &&
+                            storage_match::is_installer_or_archive_ext_w(ext)) {
                             std::wstring fpath = join_path_w(cur_dir, name);
+                            if (is_file_locked_in_use(fpath)) continue;
                             StorageCandidate c;
                             c.id = win::generate_id("st");
                             c.path = win::wide_to_utf8(fpath);
-                            c.group_label = "Old Download";
+                            c.group_label = stale_description;
                             c.category = "old_download";
                             c.risk = "review";
                             c.size_bytes = sz;
                             c.file_count = 1;
                             c.age_days = age;
                             c.is_dir = false;
-                            std::wstring_view ext = storage_match::extension_lower_w(name);
                             if (!ext.empty()) c.top_extensions = win::wide_to_utf8(ext);
                             std::lock_guard<std::mutex> lk(agg_mtx);
                             if (out_stale_items.size() < 40) {
                                 out_stale_items.push_back(std::move(c));
                             }
-                        } else if (!collect_stale_files && local_files <= 250) {
-                            std::wstring_view ext = storage_match::extension_lower_w(name);
-                            if (!ext.empty()) {
-                                std::string ex = win::wide_to_utf8(ext);
-                                std::lock_guard<std::mutex> lk(agg_mtx);
-                                if (ext_counts.size() < 64 || ext_counts.count(ex)) {
-                                    ext_counts[ex]++;
-                                }
-                            }
+                        }
+                        continue;
+                    }
+
+                    if (min_age_hours > 0) {
+                        if (age_hours_from_ft(mt, now_ft) < min_age_hours) continue;
+                        if (is_file_locked_in_use(join_path_w(cur_dir, name))) continue;
+                    }
+
+                    local_bytes += sz;
+                    ++local_files;
+                    if (age > local_max_age) local_max_age = age;
+
+                    if (local_files <= 250 && !ext.empty()) {
+                        std::string ex = win::wide_to_utf8(ext);
+                        std::lock_guard<std::mutex> lk(agg_mtx);
+                        if (ext_counts.size() < 64 || ext_counts.count(ex)) {
+                            ext_counts[ex]++;
                         }
                     }
                 } while (FindNextFileW(hFind, &ffd));
@@ -356,7 +518,7 @@ void measure_folder_parallel(const std::wstring& root_dir,
         }
     };
 
-    const unsigned n_threads = 2; // Lightweight per-junk-folder parallelism
+    const unsigned n_threads = 2;
     std::vector<std::thread> threads;
     threads.reserve(n_threads);
     for (unsigned i = 0; i < n_threads; ++i) threads.emplace_back(worker_fn);
@@ -407,12 +569,199 @@ std::vector<std::wstring> default_scan_roots() {
             std::wstring drv;
             drv.push_back(ch);
             drv.append(L":\\");
-            UINT dt = GetDriveTypeW(drv.c_str());
-            if (dt == DRIVE_FIXED) roots.push_back(drv);
+            if (GetDriveTypeW(drv.c_str()) == DRIVE_FIXED) roots.push_back(drv);
         }
     }
     if (roots.empty()) roots.push_back(L"C:\\");
     return roots;
+}
+
+std::vector<std::wstring> default_user_data_roots() {
+    std::vector<std::wstring> roots;
+    std::wstring user = get_env_w(L"USERPROFILE");
+    if (!user.empty()) {
+        static constexpr std::wstring_view kLibs[] = {
+            L"Desktop", L"Documents", L"Downloads", L"Pictures", L"Videos", L"Music"
+        };
+        for (std::wstring_view lib : kLibs) {
+            std::wstring dir = join_path_w(user, lib);
+            if (is_real_dir_w(dir)) roots.push_back(normalize_root_w(dir));
+        }
+    }
+    std::wstring sys_drv = get_env_w(L"SystemDrive");
+    wchar_t sys_letter = (!sys_drv.empty() ? storage_match::ascii_lower_w(sys_drv[0]) : L'c');
+    DWORD mask = GetLogicalDrives();
+    for (wchar_t ch = L'D'; ch <= L'Z'; ++ch) {
+        if (storage_match::ascii_lower_w(ch) == sys_letter) continue;
+        if (mask & (1u << (ch - L'A'))) {
+            std::wstring drv;
+            drv.push_back(ch);
+            drv.append(L":\\");
+            if (GetDriveTypeW(drv.c_str()) == DRIVE_FIXED) roots.push_back(drv);
+        }
+    }
+    return roots;
+}
+
+struct DupFileEntry {
+    std::wstring path;
+    uint64_t mtime_100ns = 0;
+};
+
+void find_exact_duplicates_impl(const std::vector<std::wstring>& roots,
+                                uint64_t min_dup_bytes,
+                                bool exclude_binaries,
+                                bool use_user_cleanup_prune,
+                                std::atomic<bool>& cancel_flag,
+                                std::vector<DuplicateGroup>& out_groups,
+                                uint64_t& out_files,
+                                uint64_t& out_dirs) {
+    out_groups.clear();
+    out_files = 0;
+    out_dirs = 0;
+
+    WorkQueue wq;
+    for (const auto& r : roots) {
+        wq.dirs.push_back(normalize_root_w(r));
+    }
+
+    std::atomic<uint64_t> files_cnt{0};
+    std::atomic<uint64_t> dirs_cnt{0};
+    std::mutex map_mtx;
+    std::unordered_map<uint64_t, std::vector<DupFileEntry>> by_size;
+    constexpr size_t kMaxSizeCandidates = 25000;
+    size_t stored_paths = 0;
+
+    auto walk_fn = [&]() {
+        BackgroundThreadGuard bg;
+        std::wstring cur_dir;
+        std::vector<std::wstring> sub_batch;
+        sub_batch.reserve(32);
+
+        while (wq.pop(cur_dir, cancel_flag)) {
+            std::wstring pattern = join_path_w(cur_dir, L"*");
+            WIN32_FIND_DATAW ffd{};
+            HANDLE hFind = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &ffd,
+                                            FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+            if (hFind != INVALID_HANDLE_VALUE) {
+                uint64_t lf = 0, ld = 0;
+                do {
+                    if (cancel_flag.load(std::memory_order_relaxed)) break;
+                    std::wstring_view name(ffd.cFileName);
+                    if (name == L"." || name == L"..") continue;
+                    if (ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+
+                    if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                        std::wstring child = join_path_w(cur_dir, name);
+                        bool prune = use_user_cleanup_prune
+                                         ? storage_match::should_prune_user_cleanup_dir_w(child, name)
+                                         : storage_match::should_prune_dir_w(child, name);
+                        if (prune) continue;
+                        ++ld;
+                        sub_batch.push_back(std::move(child));
+                        if (sub_batch.size() >= 32) wq.push_batch(sub_batch);
+                        continue;
+                    }
+
+                    ++lf;
+                    std::wstring_view ext = storage_match::extension_lower_w(name);
+                    if (is_critical_binary_ext_w(ext)) continue;
+                    if (exclude_binaries && storage_match::is_system_or_app_binary_ext_w(ext)) continue;
+
+                    uint64_t sz = (static_cast<uint64_t>(ffd.nFileSizeHigh) << 32) | ffd.nFileSizeLow;
+                    if (sz < min_dup_bytes) continue;
+
+                    DupFileEntry entry{join_path_w(cur_dir, name), filetime_to_u64(ffd.ftLastWriteTime)};
+                    std::lock_guard<std::mutex> lk(map_mtx);
+                    if (stored_paths < kMaxSizeCandidates) {
+                        by_size[sz].push_back(std::move(entry));
+                        ++stored_paths;
+                    }
+                } while (FindNextFileW(hFind, &ffd));
+                FindClose(hFind);
+                wq.push_batch(sub_batch);
+                files_cnt.fetch_add(lf, std::memory_order_relaxed);
+                dirs_cnt.fetch_add(ld, std::memory_order_relaxed);
+            }
+            wq.finish_one();
+        }
+    };
+
+    const unsigned n_threads = std::min<unsigned>(4, std::max<unsigned>(1, std::thread::hardware_concurrency() / 2));
+    std::vector<std::thread> threads;
+    for (unsigned i = 0; i < n_threads; ++i) threads.emplace_back(walk_fn);
+    for (auto& t : threads) t.join();
+
+    out_files = files_cnt.load();
+    out_dirs = dirs_cnt.load();
+    if (cancel_flag.load()) return;
+
+    std::vector<std::pair<uint64_t, std::vector<DupFileEntry>>> dup_sizes;
+    for (auto& [sz, entries] : by_size) {
+        if (entries.size() >= 2) {
+            dup_sizes.push_back({sz, std::move(entries)});
+        }
+    }
+    by_size.clear();
+
+    std::sort(dup_sizes.begin(), dup_sizes.end(), [](const auto& a, const auto& b) {
+        return (a.first * (a.second.size() - 1)) > (b.first * (b.second.size() - 1));
+    });
+
+    std::vector<uint8_t> sha_buf(kSha256BufSize);
+    for (auto& [sz, entries] : dup_sizes) {
+        if (cancel_flag.load() || out_groups.size() >= StorageScanner::kMaxDupGroups) break;
+
+        std::unordered_map<uint64_t, std::vector<DupFileEntry>> by_partial;
+        for (auto& entry : entries) {
+            if (cancel_flag.load()) break;
+            uint64_t ph = 0;
+            if (fnv1a_partial_hash_file(entry.path, sz, ph)) {
+                by_partial[ph].push_back(std::move(entry));
+            }
+        }
+
+        for (auto& [ph, p_entries] : by_partial) {
+            if (cancel_flag.load() || out_groups.size() >= StorageScanner::kMaxDupGroups) break;
+            if (p_entries.size() < 2) continue;
+
+            std::unordered_map<std::string, std::vector<DupFileEntry>> by_sha;
+            for (auto& entry : p_entries) {
+                if (cancel_flag.load()) break;
+                std::string hex;
+                if (sha256_file_cng(entry.path, hex, sha_buf)) {
+                    by_sha[hex].push_back(std::move(entry));
+                }
+            }
+
+            for (auto& [hex, exact_entries] : by_sha) {
+                if (exact_entries.size() < 2) continue;
+                std::sort(exact_entries.begin(), exact_entries.end(),
+                          [](const DupFileEntry& a, const DupFileEntry& b) {
+                              int sa = storage_match::duplicate_keeper_score_w(a.path);
+                              int sb = storage_match::duplicate_keeper_score_w(b.path);
+                              if (sa != sb) return sa > sb;
+                              if (a.mtime_100ns != b.mtime_100ns) return a.mtime_100ns < b.mtime_100ns;
+                              return a.path.size() < b.path.size();
+                          });
+                DuplicateGroup g;
+                g.sha256_short = hex.substr(0, 12);
+                g.file_size_bytes = sz;
+                g.paths.reserve(exact_entries.size());
+                for (const auto& ep : exact_entries) {
+                    g.paths.push_back(win::wide_to_utf8(ep.path));
+                }
+                out_groups.push_back(std::move(g));
+                if (out_groups.size() >= StorageScanner::kMaxDupGroups) break;
+            }
+        }
+    }
+
+    std::sort(out_groups.begin(), out_groups.end(), [](const DuplicateGroup& a, const DuplicateGroup& b) {
+        uint64_t ra = a.file_size_bytes * (a.paths.size() > 1 ? (a.paths.size() - 1) : 0);
+        uint64_t rb = b.file_size_bytes * (b.paths.size() > 1 ? (b.paths.size() - 1) : 0);
+        return ra > rb;
+    });
 }
 
 } // namespace
@@ -561,18 +910,22 @@ void StorageScanner::set_status_message(const std::string& msg) {
     status_.status_message = msg;
 }
 
+// Deterministic C++ allowlist is the sole authority for risk == "safe".
 void StorageScanner::apply_ai_advice(const std::vector<StorageAiAdvice>& advice) {
     std::lock_guard<std::mutex> lk(status_mtx_);
     for (const auto& a : advice) {
         for (auto& c : status_.candidates) {
-            if (c.id == a.id) {
-                if (a.risk == "safe" || a.risk == "review" || a.risk == "keep") {
-                    c.risk = a.risk;
-                }
+            if (c.id != a.id) continue;
+            if (a.risk == "keep") {
+                c.risk = "keep";
                 c.ai_reason = a.reason_short;
-                c.ai_confidence = std::clamp(a.confidence, 0.0, 1.0);
-                break;
+            } else if (a.risk == "safe" && c.risk != "safe") {
+                c.ai_reason = "[Gợi ý AI: có thể dọn] " + a.reason_short;
+            } else {
+                c.ai_reason = a.reason_short;
             }
+            c.ai_confidence = std::clamp(a.confidence, 0.0, 1.0);
+            break;
         }
     }
 }
@@ -637,139 +990,8 @@ void StorageScanner::find_exact_duplicates(const std::vector<std::wstring>& root
                                            std::vector<DuplicateGroup>& out_groups,
                                            uint64_t& out_files,
                                            uint64_t& out_dirs) {
-    out_groups.clear();
-    out_files = 0;
-    out_dirs = 0;
-
-    // Stage 1: Group by exact uint64_t file size (>= min_dup_bytes), 0 file reads
-    WorkQueue wq;
-    for (const auto& r : roots) {
-        wq.dirs.push_back(normalize_root_w(r));
-    }
-
-    std::atomic<uint64_t> files_cnt{0};
-    std::atomic<uint64_t> dirs_cnt{0};
-    std::mutex map_mtx;
-    std::unordered_map<uint64_t, std::vector<std::wstring>> by_size;
-    constexpr size_t kMaxSizeCandidates = 25000;
-    size_t stored_paths = 0;
-
-    auto walk_fn = [&]() {
-        BackgroundThreadGuard bg;
-        std::wstring cur_dir;
-        std::vector<std::wstring> sub_batch;
-        sub_batch.reserve(32);
-
-        while (wq.pop(cur_dir, cancel_flag)) {
-            std::wstring pattern = join_path_w(cur_dir, L"*");
-            WIN32_FIND_DATAW ffd{};
-            HANDLE hFind = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &ffd,
-                                            FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-            if (hFind != INVALID_HANDLE_VALUE) {
-                uint64_t lf = 0, ld = 0;
-                do {
-                    if (cancel_flag.load(std::memory_order_relaxed)) break;
-                    std::wstring_view name(ffd.cFileName);
-                    if (name == L"." || name == L"..") continue;
-                    if (ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
-
-                    if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                        std::wstring child = join_path_w(cur_dir, name);
-                        if (storage_match::should_prune_dir_w(child, name)) continue;
-                        ++ld;
-                        sub_batch.push_back(std::move(child));
-                        if (sub_batch.size() >= 32) wq.push_batch(sub_batch);
-                    } else {
-                        ++lf;
-                        uint64_t sz = (static_cast<uint64_t>(ffd.nFileSizeHigh) << 32) | ffd.nFileSizeLow;
-                        if (sz >= min_dup_bytes) {
-                            std::wstring full = join_path_w(cur_dir, name);
-                            std::lock_guard<std::mutex> lk(map_mtx);
-                            if (stored_paths < kMaxSizeCandidates) {
-                                by_size[sz].push_back(std::move(full));
-                                ++stored_paths;
-                            }
-                        }
-                    }
-                } while (FindNextFileW(hFind, &ffd));
-                FindClose(hFind);
-                wq.push_batch(sub_batch);
-                files_cnt.fetch_add(lf, std::memory_order_relaxed);
-                dirs_cnt.fetch_add(ld, std::memory_order_relaxed);
-            }
-            wq.finish_one();
-        }
-    };
-
-    const unsigned n_threads = std::min<unsigned>(4, std::max<unsigned>(1, std::thread::hardware_concurrency() / 2));
-    std::vector<std::thread> threads;
-    for (unsigned i = 0; i < n_threads; ++i) threads.emplace_back(walk_fn);
-    for (auto& t : threads) t.join();
-
-    out_files = files_cnt.load();
-    out_dirs = dirs_cnt.load();
-    if (cancel_flag.load()) return;
-
-    // Collect size buckets with >= 2 files, sorted largest first so Top-50 maximizes reclaimed bytes
-    std::vector<std::pair<uint64_t, std::vector<std::wstring>>> dup_sizes;
-    for (auto& [sz, paths] : by_size) {
-        if (paths.size() >= 2) {
-            dup_sizes.push_back({sz, std::move(paths)});
-        }
-    }
-    by_size.clear();
-
-    std::sort(dup_sizes.begin(), dup_sizes.end(), [](const auto& a, const auto& b) {
-        return (a.first * (a.second.size() - 1)) > (b.first * (b.second.size() - 1));
-    });
-
-    // Stage 2: 64-bit FNV-1a partial hash (16 KB head + 16 KB tail = max 32 KB read)
-    // Stage 3: Full streaming SHA-256 via Windows CNG (bcrypt.dll), single reusable 256 KB buffer
-    std::vector<uint8_t> sha_buf(kSha256BufSize);
-    for (auto& [sz, paths] : dup_sizes) {
-        if (cancel_flag.load() || out_groups.size() >= kMaxDupGroups) break;
-
-        std::unordered_map<uint64_t, std::vector<std::wstring>> by_partial;
-        for (auto& p : paths) {
-            if (cancel_flag.load()) break;
-            uint64_t ph = 0;
-            if (fnv1a_partial_hash_file(p, sz, ph)) {
-                by_partial[ph].push_back(std::move(p));
-            }
-        }
-
-        for (auto& [ph, p_paths] : by_partial) {
-            if (cancel_flag.load() || out_groups.size() >= kMaxDupGroups) break;
-            if (p_paths.size() < 2) continue;
-
-            std::unordered_map<std::string, std::vector<std::wstring>> by_sha;
-            for (auto& p : p_paths) {
-                if (cancel_flag.load()) break;
-                std::string hex;
-                if (sha256_file_cng(p, hex, sha_buf)) {
-                    by_sha[hex].push_back(std::move(p));
-                }
-            }
-
-            for (auto& [hex, exact_paths] : by_sha) {
-                if (exact_paths.size() < 2) continue;
-                DuplicateGroup g;
-                g.sha256_short = hex.substr(0, 12);
-                g.file_size_bytes = sz;
-                for (const auto& ep : exact_paths) {
-                    g.paths.push_back(win::wide_to_utf8(ep));
-                }
-                out_groups.push_back(std::move(g));
-                if (out_groups.size() >= kMaxDupGroups) break;
-            }
-        }
-    }
-
-    std::sort(out_groups.begin(), out_groups.end(), [](const DuplicateGroup& a, const DuplicateGroup& b) {
-        uint64_t ra = a.file_size_bytes * (a.paths.size() > 1 ? (a.paths.size() - 1) : 0);
-        uint64_t rb = b.file_size_bytes * (b.paths.size() > 1 ? (b.paths.size() - 1) : 0);
-        return ra > rb;
-    });
+    find_exact_duplicates_impl(roots, min_dup_bytes, false, false,
+                               cancel_flag, out_groups, out_files, out_dirs);
 }
 
 bool StorageScanner::start_scan(const StorageScanRequest& req) {
@@ -848,34 +1070,35 @@ void StorageScanner::run_scan_worker(StorageScanRequest req) {
     }
 
     if (req.mode == "quick_junk") {
-        auto targets = build_quick_junk_targets(std::max(1, req.stale_days));
+        auto rules = build_verified_junk_rules(std::max(1, req.stale_days));
         uint64_t total_files = 0, total_dirs = 0, total_reclaim = 0;
         std::vector<StorageCandidate> cands;
 
-        for (const auto& t : targets) {
+        for (const auto& r : rules) {
             if (cancel_flag_.load()) break;
             uint64_t bytes = 0, dirs = 0;
             uint32_t files = 0;
             int max_age = 0;
             std::string top_exts;
             std::vector<StorageCandidate> stale_items;
-            measure_folder_parallel(t.path, t.stale_only, t.stale_days, now_ft, cancel_flag_,
+            measure_folder_parallel(r.path, r.min_age_hours, r.stale_only, r.stale_days,
+                                    r.description, now_ft, cancel_flag_,
                                     bytes, files, dirs, max_age, top_exts, stale_items);
             total_files += files;
             total_dirs += dirs;
 
-            if (t.stale_only) {
+            if (r.stale_only) {
                 for (auto& si : stale_items) {
                     total_reclaim += si.size_bytes;
                     cands.push_back(std::move(si));
                 }
-            } else if (bytes >= 1024 * 1024) { // Show folders >= 1 MB
+            } else if (bytes >= 1024 * 1024) {
                 StorageCandidate c;
                 c.id = win::generate_id("jk");
-                c.path = win::wide_to_utf8(t.path);
-                c.group_label = t.group_label;
-                c.category = t.category;
-                c.risk = t.risk;
+                c.path = win::wide_to_utf8(r.path);
+                c.group_label = r.description;
+                c.category = r.category;
+                c.risk = r.risk;
                 c.size_bytes = bytes;
                 c.file_count = files;
                 c.age_days = max_age;
@@ -906,26 +1129,29 @@ void StorageScanner::run_scan_worker(StorageScanRequest req) {
     }
 
     if (req.mode == "duplicates") {
-        std::vector<std::wstring> roots;
-        if (!req.root_path.empty()) roots.push_back(normalize_root_w(win::utf8_to_wide(req.root_path)));
-        else roots = default_scan_roots();
+        bool is_default_scope = req.root_path.empty();
+        std::vector<std::wstring> roots = is_default_scope
+                                              ? default_user_data_roots()
+                                              : std::vector<std::wstring>{normalize_root_w(win::utf8_to_wide(req.root_path))};
 
         uint64_t min_dup_bytes = static_cast<uint64_t>(std::max(0.01, req.min_dup_mb) * 1024.0 * 1024.0);
         std::vector<DuplicateGroup> groups;
         uint64_t files = 0, dirs = 0;
-        find_exact_duplicates(roots, min_dup_bytes, cancel_flag_, groups, files, dirs);
+        find_exact_duplicates_impl(roots, min_dup_bytes, is_default_scope, is_default_scope,
+                                   cancel_flag_, groups, files, dirs);
 
         uint64_t total_reclaim = 0;
         std::vector<StorageCandidate> cands;
         for (const auto& g : groups) {
             if (g.paths.size() < 2) continue;
             total_reclaim += g.file_size_bytes * (g.paths.size() - 1);
-            // Add duplicates (skip first copy as default keeper recommendation)
             for (size_t i = 0; i < g.paths.size() && cands.size() < kMaxSearchHits; ++i) {
                 StorageCandidate c;
                 c.id = win::generate_id("dp");
                 c.path = g.paths[i];
-                c.group_label = "Duplicate #" + g.sha256_short;
+                c.group_label = (i == 0)
+                                    ? ("Bản gốc gợi ý giữ (#" + g.sha256_short + ")")
+                                    : ("Bản trùng lặp SHA-256 (#" + g.sha256_short + ")");
                 c.category = "duplicate";
                 c.risk = (i == 0) ? "keep" : "review";
                 c.size_bytes = g.file_size_bytes;
@@ -955,14 +1181,14 @@ void StorageScanner::run_scan_worker(StorageScanRequest req) {
         return;
     }
 
-    // large_files or custom_folder
+    bool use_user_cleanup_prune = (req.mode == "large_files" && req.root_path.empty());
     std::vector<std::wstring> roots;
     if (!req.root_path.empty()) roots.push_back(normalize_root_w(win::utf8_to_wide(req.root_path)));
-    else roots = default_scan_roots();
+    else roots = default_user_data_roots();
 
     uint64_t min_bytes = static_cast<uint64_t>(std::max(0.0, req.min_size_mb) * 1024.0 * 1024.0);
     if (req.mode == "custom_folder" && min_bytes > 10 * 1024 * 1024) {
-        min_bytes = 1024 * 1024; // Custom folder shows files >= 1 MB by default
+        min_bytes = 1024 * 1024;
     }
 
     WorkQueue wq;
@@ -994,12 +1220,25 @@ void StorageScanner::run_scan_worker(StorageScanRequest req) {
 
                     if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                         std::wstring child = join_path_w(cur_dir, name);
-                        if (storage_match::should_prune_dir_w(child, name)) continue;
+                        bool prune = use_user_cleanup_prune
+                                         ? storage_match::should_prune_user_cleanup_dir_w(child, name)
+                                         : storage_match::should_prune_dir_w(child, name);
+                        if (prune) continue;
                         ++ld;
                         sub_batch.push_back(std::move(child));
                         if (sub_batch.size() >= 32) wq.push_batch(sub_batch);
                     } else {
                         ++lf;
+                        if (use_user_cleanup_prune) {
+                            std::wstring_view ext = storage_match::extension_lower_w(name);
+                            if (is_critical_binary_ext_w(ext) ||
+                                storage_match::eq_ci_w(ext, L"pak") ||
+                                storage_match::eq_ci_w(ext, L"ucas") ||
+                                storage_match::eq_ci_w(ext, L"utoc") ||
+                                storage_match::eq_ci_w(ext, L"vpk")) {
+                                continue;
+                            }
+                        }
                         uint64_t sz = (static_cast<uint64_t>(ffd.nFileSizeHigh) << 32) | ffd.nFileSizeLow;
                         if (sz >= min_bytes) {
                             int age = age_days_from_ft(filetime_to_u64(ffd.ftLastWriteTime), now_ft);

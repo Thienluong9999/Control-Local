@@ -31,9 +31,11 @@
   - 3-Tier `SafetyGuard` (`Tier 0` safe auto, `Tier 1` auto + notify, `Tier 2` explicit user approval, `Blocked`).
   - A compact top **Approval Banner** appears on any tab whenever a Tier-2 AI proposal awaits approval.
   - Full JSONL audit trail (`logs/audit.jsonl`) and one-click **Rollback** for reversible actions.
-- **Storage Cleanup & Fast File Search (Tab 4):**
+- **Storage Cleanup & Fast File Search (Tab 4 — v1.3.0 Hardened):**
   - Parallel C++20 Win32 scanner (`FindFirstFileExW` + bounded heaps, `< 4 MB` peak RAM).
-  - 3-stage exact duplicate detection (size -> partial FNV-1a -> hardware-accelerated CNG SHA-256).
+  - **Verified Junk Allowlist:** Only 100% regeneratable caches and `Temp > 24h` (skipping locked/in-use files, multi-profile browser `Cache\Cache_Data` / `Code Cache` without touching passwords/bookmarks/history, Firefox `cache2\entries`, CrashDumps/WER, Discord/VS Code cache, and pip/npm/NuGet/Yarn cache) are marked **`An toàn`**. `%USERPROFILE%\.cache`, `pnpm\store`, and `Windows Update` (`SoftwareDistribution\Download`) are explicitly excluded to prevent breaking AI models, dev workspaces, or Windows.
+  - **AI Anti-Hallucination Safety Lock:** The manual Local AI advisor can only explain items or downgrade to `Nên giữ` (`keep`), and can **never** auto-promote a file to `An toàn` (`safe`).
+  - **Strict Scope Isolation & Smart Duplicate Keeper:** `File lớn` and `Trùng lặp SHA-256` (3-stage: size -> partial FNV-1a -> hardware-accelerated CNG SHA-256) skip OS/App/Game install directories and binary/VM extensions (`.dll`, `.exe`, `.pak`, `.vhdx`, etc.), with deterministic original-file **`[Giữ]`** ranking.
   - Zero persistent disk index; fast in-RAM session search (`multi-token`, `*.ext`, `ext:`, `>100MB`, `>30d`).
   - Optional **Read-Only Admin Deep Scan / NTFS MFT Search** via `ControlLocal.exe --elevated` (strictly read-only — **zero file-deletion code**).
   - Deletion is strictly **user-initiated only** (`origin == "user"`), defaulting to **Recycle Bin** with an explicit confirmation checkbox required for **Permanent Delete**.
@@ -146,9 +148,9 @@ Unified into 2 sub-tabs (no duplicate process tables):
 
 #### 4. `Dọn rác & File` (Storage Cleanup & Fast File Search)
 - **Fast Search Bar:** Supports multi-token AND matching (`log error 2026`), wildcards (`*.gguf`, `cache_*.tmp`), inline filters (`ext:log,tmp`, `>100MB`, `<50MB`, `>30d`), and optional **`Quét sâu Admin (MFT - chỉ đọc)`** when the elevated task is installed.
-- **Cleanup Modes:** **Quét rác nhanh (Quick Junk)**, **File lớn (>200 MB)**, **Tìm trùng lặp (SHA-256)** via 3-stage CNG SHA-256, **Quét thư mục (Custom Folder)**, **Quét sâu Admin (chỉ đọc)**, and **Hủy (Cancel)**.
-- **Manual AI Advisor (`Phân tích mục lạ bằng AI`):** Runs only on click, inspects up to 20 ambiguous items using your configured 3B–8B tool-calling GGUF model, returns short `safe` / `review` / `keep` advice, and releases 100% VRAM immediately.
-- **Safe Deletion Modal:** Automated systems (`rule`, `tiny_ml`, `spark_ai`) can **never** delete files. Defaults to **Chuyển vào Thùng rác (Recycle Bin — An toàn)**; **Permanent Delete** requires checking an explicit confirmation checkbox first.
+- **Cleanup Modes:** **Quét rác nhanh (Quick Junk)** (uses the **Verified Junk Allowlist** — only 100% regeneratable caches & `Temp > 24h`, skipping in-use files; excludes `%USERPROFILE%\.cache`, `pnpm\store`, and `Windows Update`), **File lớn (>200 MB)**, **Tìm trùng lặp (SHA-256)** via 3-stage CNG SHA-256 (both enforce **Strict Scope Isolation** skipping OS/App/Game install directories and binary/VM extensions `.dll`, `.exe`, `.pak`, `.vhdx`, with deterministic `[Giữ]` ranking), **Quét thư mục (Custom Folder)**, **Quét sâu Admin (chỉ đọc)**, and **Hủy (Cancel)**.
+- **Manual AI Advisor (`Phân tích mục lạ bằng AI`):** Runs only on click, inspects up to 20 ambiguous items using your configured 3B–8B tool-calling GGUF model, and releases 100% VRAM immediately. Protected by an **Anti-Hallucination Safety Lock**: AI can explain or downgrade to **`Nên giữ`** (`keep`), never auto-promote an item to **`An toàn`** (`safe`).
+- **Safe Deletion Modal:** Automated systems (`rule`, `tiny_ml`, `spark_ai`) can **never** delete files. Defaults to **Chuyển vào Thùng rác (Recycle Bin — An toàn)**; **Permanent Delete** requires checking an explicit confirmation checkbox first. Displays a warning when selected items include `Xem xét` or `Nên giữ` risk levels.
 
 #### `Cài đặt & Nhật ký [N]` (Settings, Tiny-ML, Approvals & Audit)
 Two clean sub-tabs tucked at the bottom of the sidebar:
@@ -210,7 +212,7 @@ Control Local keeps personal paths out of Git. Configure your own models and scr
 
 - No memory injection, no process handle elevation, no kernel drivers.
 - Immutable deny-list protects Windows core binaries, Anti-Cheat engines (`vgc.exe`, `EasyAntiCheat*.exe`, `BEService.exe`, `SGuard64.exe`, `ACE-Guard*`, etc.), foreground apps, and `user_pinned` apps.
-- Storage deletion blocks drive roots, UNC/device paths, `..` traversal, symlinks/junctions, `C:\Windows` (except `Temp`), `Program Files`, `.ssh`, `.gnupg`, `.aws`, `.git`, Control Local's own folder, and active executables.
+- Storage deletion (`SafetyGuard::is_path_safe_to_delete`) blocks drive roots, UNC/device paths, `..` traversal, symlinks/junctions, `%WINDIR%` (except `Temp`), `Program Files`, `ProgramData`, `%LOCALAPPDATA%\Programs`, `Packages`, `WindowsApps`, DPAPI `Protect`, `Credentials`, `Vault`, top-level personal roots (`Desktop`, `Documents`, `Downloads`, `Pictures`, `Videos`, `Music`, `AppData`, `OneDrive`), system/VM files (`pagefile.sys`, `hiberfil.sys`, `ntuser.dat`, `.vhdx`, `.vmdk`, `.vdi`), `.ssh`, `.gnupg`, `.aws`, `.git`, `.env`, Control Local's own folder, active running `.exe` binaries, and `user_pinned` app paths.
 - `ControlLocal.exe --elevated` is strictly allowlisted and **READ-ONLY** for storage operations.
 
 ---
