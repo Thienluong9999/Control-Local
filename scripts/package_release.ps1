@@ -1,10 +1,11 @@
 param(
-    [string]$Version = "v1.3.0",
+    [string]$Version = "v1.4.0",
     [switch]$IncludeLocalConfig,
     [string]$OutDir = ""
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 $Root = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = Join-Path $Root "dist"
@@ -49,6 +50,7 @@ $ScrDst = Join-Path $StageDir "scripts"
 New-Item -ItemType Directory -Force -Path $ScrDst | Out-Null
 Copy-Item (Join-Path $Root "scripts\install_elevated_task.ps1") $ScrDst -Force
 Copy-Item (Join-Path $Root "scripts\set_autostart.ps1") $ScrDst -Force
+Copy-Item (Join-Path $Root "scripts\uninstall.ps1") $ScrDst -Force
 
 $ToolDst = Join-Path $StageDir "tools"
 New-Item -ItemType Directory -Force -Path $ToolDst | Out-Null

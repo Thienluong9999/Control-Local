@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -23,6 +24,7 @@ int64_t now_epoch_ms();
 int current_local_hour();
 std::string generate_id(std::string_view prefix = "");
 
+std::filesystem::path self_exe_path();
 std::filesystem::path exe_dir();
 std::filesystem::path project_root();
 
@@ -36,6 +38,9 @@ bool write_json_file_atomic(const std::filesystem::path& path, const nlohmann::j
 bool is_running_as_admin();
 bool is_elevated_task_installed(const std::wstring& task_name = L"ControlLocalElevated");
 bool trigger_elevated_task(const std::wstring& task_name = L"ControlLocalElevated");
+bool is_autostart_enabled(const std::wstring& name = L"ControlLocalDaemon");
+bool set_autostart_enabled(bool enabled, const std::wstring& name = L"ControlLocalDaemon");
+bool launch_self_elevated_arg(const std::wstring& args);
 
 // Safe user-mode process helpers (never use PROCESS_VM_READ/WRITE/ALL_ACCESS)
 std::vector<uint32_t> find_pids_by_name(std::string_view exe_name_ci);
@@ -46,6 +51,7 @@ int kill_processes_by_name_fast(std::string_view exe_name_ci);
 std::string parse_exe_from_command(std::string_view cmd);
 
 // DirectX UserGpuPreferences helper (HKCU, user-mode)
+std::unordered_map<std::string, int> load_all_user_gpu_prefs();
 int get_user_gpu_pref_raw(const std::string& exe_path, bool* exists = nullptr);
 bool set_user_gpu_pref_raw(const std::string& exe_path, int gpu_pref); // 0 deletes entry
 

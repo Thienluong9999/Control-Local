@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #include <psapi.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -92,11 +93,15 @@ std::string generate_id(std::string_view prefix) {
     return oss.str();
 }
 
-std::filesystem::path exe_dir() {
+std::filesystem::path self_exe_path() {
     wchar_t buf[MAX_PATH * 4]{};
     DWORD n = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
     if (n == 0) return std::filesystem::current_path();
-    return std::filesystem::path(std::wstring(buf, n)).parent_path();
+    return std::filesystem::path(std::wstring(buf, n));
+}
+
+std::filesystem::path exe_dir() {
+    return self_exe_path().parent_path();
 }
 
 std::filesystem::path project_root() {
@@ -208,11 +213,99 @@ static bool run_schtasks_hidden(const std::wstring& args, DWORD timeout_ms = 500
 }
 
 bool is_elevated_task_installed(const std::wstring& task_name) {
-    return run_schtasks_hidden(L"/Query /TN \"" + task_name + L"\"", 4000);
+    if (task_name.empty()) return false;
+    wchar_t win_dir[MAX_PATH]{};
+    UINT n = GetWindowsDirectoryW(win_dir, static_cast<UINT>(std::size(win_dir)));
+    std::wstring base = (n > 0 && n < std::size(win_dir)) ? std::wstring(win_dir, n) : std::wstring(L"C:\\Windows");
+    std::wstring task_path = base + L"\\System32\\Tasks\\" + task_name;
+    DWORD attrs = GetFileAttributesW(task_path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
 bool trigger_elevated_task(const std::wstring& task_name) {
     return run_schtasks_hidden(L"/Run /TN \"" + task_name + L"\"", 5000);
+}
+
+static constexpr wchar_t kRunSubKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static constexpr wchar_t kStartupApprovedSubKey[] =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+
+bool is_autostart_enabled(const std::wstring& name) {
+    if (name.empty()) return false;
+    HKEY hrun = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunSubKey, 0, KEY_READ, &hrun) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0;
+    DWORD data_len = 0;
+    LONG st = RegQueryValueExW(hrun, name.c_str(), nullptr, &type, nullptr, &data_len);
+    RegCloseKey(hrun);
+    if (st != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || data_len <= sizeof(wchar_t)) {
+        return false;
+    }
+
+    HKEY happ = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kStartupApprovedSubKey, 0, KEY_READ, &happ) == ERROR_SUCCESS) {
+        BYTE buf[32]{};
+        DWORD b_type = 0;
+        DWORD b_len = sizeof(buf);
+        LONG ast = RegQueryValueExW(happ, name.c_str(), nullptr, &b_type, buf, &b_len);
+        RegCloseKey(happ);
+        if (ast == ERROR_SUCCESS && b_type == REG_BINARY && b_len >= 1) {
+            return (buf[0] & 0x01) == 0;
+        }
+    }
+    return true;
+}
+
+bool set_autostart_enabled(bool enabled, const std::wstring& name) {
+    if (name.empty()) return false;
+    if (enabled) {
+        HKEY hrun = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunSubKey, 0, nullptr, 0, KEY_WRITE, nullptr, &hrun, nullptr) != ERROR_SUCCESS) {
+            return false;
+        }
+        std::wstring cmd = L"\"" + self_exe_path().wstring() + L"\" --daemon";
+        DWORD bytes = static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t));
+        LONG rst = RegSetValueExW(hrun, name.c_str(), 0, REG_SZ,
+                                  reinterpret_cast<const BYTE*>(cmd.c_str()), bytes);
+        RegCloseKey(hrun);
+        if (rst != ERROR_SUCCESS) return false;
+
+        HKEY happ = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, kStartupApprovedSubKey, 0, nullptr, 0, KEY_WRITE, nullptr, &happ, nullptr) == ERROR_SUCCESS) {
+            BYTE approved[12]{};
+            approved[0] = 0x02;
+            RegSetValueExW(happ, name.c_str(), 0, REG_BINARY, approved, static_cast<DWORD>(sizeof(approved)));
+            RegCloseKey(happ);
+        }
+        return true;
+    }
+
+    bool ok = true;
+    HKEY hrun = nullptr;
+    LONG open_st = RegOpenKeyExW(HKEY_CURRENT_USER, kRunSubKey, 0, KEY_WRITE, &hrun);
+    if (open_st == ERROR_SUCCESS) {
+        LONG dst = RegDeleteValueW(hrun, name.c_str());
+        RegCloseKey(hrun);
+        if (dst != ERROR_SUCCESS && dst != ERROR_FILE_NOT_FOUND) ok = false;
+    } else if (open_st != ERROR_FILE_NOT_FOUND) {
+        ok = false;
+    }
+
+    HKEY happ = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kStartupApprovedSubKey, 0, KEY_WRITE, &happ) == ERROR_SUCCESS) {
+        RegDeleteValueW(happ, name.c_str());
+        RegCloseKey(happ);
+    }
+    return ok;
+}
+
+bool launch_self_elevated_arg(const std::wstring& args) {
+    auto exe = self_exe_path();
+    auto dir = exe.parent_path();
+    HINSTANCE res = ShellExecuteW(nullptr, L"runas", exe.c_str(), args.c_str(), dir.c_str(), SW_HIDE);
+    return reinterpret_cast<intptr_t>(res) > 32;
 }
 
 std::vector<uint32_t> find_pids_by_name(std::string_view exe_name_ci) {
@@ -297,6 +390,34 @@ static int parse_gpu_pref_string(const std::wstring& val) {
     if (val[pos] == L'2') return 2;
     if (val[pos] == L'1') return 1;
     return 0;
+}
+
+std::unordered_map<std::string, int> load_all_user_gpu_prefs() {
+    std::unordered_map<std::string, int> prefs;
+    HKEY hkey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kGpuPrefsSubKey, 0, KEY_READ, &hkey) != ERROR_SUCCESS) {
+        return prefs;
+    }
+    DWORD idx = 0;
+    wchar_t name_buf[2048]{};
+    BYTE data_buf[2048]{};
+    while (true) {
+        DWORD name_len = static_cast<DWORD>(std::size(name_buf));
+        DWORD data_len = sizeof(data_buf);
+        DWORD type = 0;
+        LONG st = RegEnumValueW(hkey, idx++, name_buf, &name_len, nullptr, &type, data_buf, &data_len);
+        if (st != ERROR_SUCCESS) break;
+        if (type == REG_SZ && data_len >= sizeof(wchar_t)) {
+            std::string entry = wide_to_utf8(std::wstring_view(name_buf, name_len));
+            std::wstring val(reinterpret_cast<const wchar_t*>(data_buf), data_len / sizeof(wchar_t));
+            int pref = parse_gpu_pref_string(val);
+            if (pref == 1 || pref == 2) {
+                prefs[canonical_path(entry)] = pref;
+            }
+        }
+    }
+    RegCloseKey(hkey);
+    return prefs;
 }
 
 int get_user_gpu_pref_raw(const std::string& exe_path, bool* exists) {

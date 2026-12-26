@@ -30,10 +30,11 @@ Control Local/
 │   ├── build.ps1                    # CMake + MSVC Release/Debug builder (static /MT CRT)
 │   ├── install_elevated_task.ps1    # 1-time UAC setup for ControlLocalElevated
 │   ├── set_autostart.ps1            # Enable/disable HKCU Run auto-start for ControlLocal.exe --daemon
+│   ├── uninstall.ps1                # Clean uninstaller script (optional -PurgeData)
 │   └── package_release.ps1          # Package standalone portable Release .zip (single ControlLocal.exe)
 ├── src/
-│   ├── main_app.cpp                 # Multi-call entry point (--daemon / --ui / --elevated) + Per-Monitor DPI v2
-│   ├── common/                      # Shared types, config loader, IPC, storage_match.hpp, Win32 helpers
+│   ├── main_app.cpp                 # Multi-call entry point (--daemon / --ui / --elevated / --install-task / --uninstall) + Per-Monitor DPI v2
+│   ├── common/                      # Shared types, config loader, keep-alive IPC, setup_uninstall.cpp, storage_match.hpp, Win32 helpers
 │   ├── controllers/                 # 8 IHwController implementations + registry
 │   ├── daemon/                      # Telemetry, Tiny-ML, SafetyGuard, AiBridge, StorageScanner, Tray/HUD
 │   ├── elevated/                    # --elevated mode (strictly allowlisted, read-only storage)
@@ -135,3 +136,9 @@ nvidia-smi --query-gpu=memory.used,memory.free,utilization.gpu --format=csv
    - Default `duplicates` and `large_files` cleanup scans MUST NOT traverse OS/app/game install directories (`should_prune_user_cleanup_dir_w()`) and `duplicates` MUST exclude binary/system/VM extensions (`is_system_or_app_binary_ext_w()`).
 5. **Public Repository Hygiene:** Never commit personal paths, local overrides (`config/rules.local.json`, `config/ai_profiles.local.json`), logs (`logs/`), runtime state (`data/`), or machine-specific hardware/app names.
 6. **Compiler & Clean-Code Discipline:** Build with `/W4 /permissive- /utf-8` on MSVC C++20 and keep warnings at zero. Keep comments concise and free of decorative `====` / `----` divider banners.
+7. **Performance Engineering Invariants (v1.4.0+):**
+   - **No periodic `EmptyWorkingSet` loops** in the daemon and **no Frame-1 UI trim** right after first render; working-set trimming may run only at meaningful idle/state transitions (once after daemon startup stabilizes, Mini Bar hide, entering `SELF_SHED`, storage scan end/cancel, or UI minimize/prolonged unfocus).
+   - **No per-process Registry opens** inside telemetry polling loops — batch-read `UserGpuPreferences` once per scan cycle via `win::load_all_user_gpu_prefs()`.
+   - **No periodic `schtasks.exe` spawning** — use `GetFileAttributesW` on `%WINDIR%\System32\Tasks\ControlLocalElevated` for status checks, reserving `schtasks.exe` strictly for explicit install/uninstall actions.
+   - **Keep-alive overlapped IPC must honor `stop_event_`** on every wait (`OVERLAPPED` read/write/connect) so daemon shutdown never hangs waiting on an idle connected Dashboard pipe.
+   - **Keep `pdh_igpu_query_` lazy & UI-gated** (`include_igpu == true` only while the Dashboard is open) and keep UI snapshot reads zero-copy via `std::shared_ptr<const UiSnapshotData>`.

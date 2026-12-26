@@ -3,7 +3,6 @@
 #endif
 #include <windows.h>
 #include <commdlg.h>
-#include <shellapi.h>
 
 #include <algorithm>
 #include <string>
@@ -51,17 +50,6 @@ std::string slugify_id(const std::string& name, const char* prefix) {
     }
     if (out.empty()) out = win::generate_id(prefix);
     return out;
-}
-
-void launch_install_elevated_task(UiState& state) {
-    auto script = win::project_root() / "scripts" / "install_elevated_task.ps1";
-    std::wstring params = L"-NoProfile -ExecutionPolicy Bypass -File \"" + script.wstring() + L"\"";
-    HINSTANCE res = ShellExecuteW(nullptr, L"runas", L"powershell.exe", params.c_str(), nullptr, SW_SHOWNORMAL);
-    if (reinterpret_cast<intptr_t>(res) > 32) {
-        state.push_toast("Đã mở trình cài đặt Elevated Task (UAC). Chờ vài giây để cập nhật.", true);
-    } else {
-        state.push_toast("Không thể mở UAC để cài Elevated Task.", false);
-    }
 }
 
 } // namespace
@@ -472,7 +460,7 @@ void render_panel_hardware_ai(UiState& state, const UiSnapshotData& snap) {
     } else {
         draw_badge("[Chưa cài Elevated Task]", colors::Yellow);
         if (ImGui::SmallButton("Cài Elevated Task (UAC 1 lần)")) {
-            launch_install_elevated_task(state);
+            state.enqueue("install_elevated_task", nlohmann::json::object(), "install_elevated_task");
         }
     }
     ImGui::EndChild();

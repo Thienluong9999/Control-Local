@@ -5,14 +5,13 @@
 #include <d3d11.h>
 #include <dwmapi.h>
 #include <dxgi.h>
+#include <dxgi1_2.h>
 #include <dxgi1_3.h>
 #include <psapi.h>
 #include <tchar.h>
 
 #include <algorithm>
-#include <chrono>
 #include <string>
-#include <thread>
 
 #include <imgui.h>
 #include <backends/imgui_impl_dx11.h>
@@ -29,6 +28,7 @@ namespace {
 constexpr wchar_t kMutexName[] = L"Local\\ControlLocalUiSingleton";
 constexpr wchar_t kWndClass[]  = L"ControlLocalMainUiWnd";
 constexpr wchar_t kWndTitle[]  = L"Control Local — Bảng điều khiển";
+constexpr UINT    kMsgUiWake   = WM_APP + 10;
 
 ID3D11Device*           g_pd3dDevice = nullptr;
 ID3D11DeviceContext*    g_pd3dDeviceContext = nullptr;
@@ -36,6 +36,7 @@ IDXGISwapChain*         g_pSwapChain = nullptr;
 ID3D11RenderTargetView* g_mainRenderTargetView = nullptr;
 UINT                    g_ResizeWidth = 0;
 UINT                    g_ResizeHeight = 0;
+int64_t                 g_last_input_ms = 0;
 
 void create_render_target() {
     ID3D11Texture2D* pBackBuffer = nullptr;
@@ -84,21 +85,6 @@ bool create_device_d3d(HWND hWnd) {
     }
     IDXGIAdapter1* chosen = select_igpu_adapter(factory);
 
-    DXGI_SWAP_CHAIN_DESC sd{};
-    sd.BufferCount = 2;
-    sd.BufferDesc.Width = 0;
-    sd.BufferDesc.Height = 0;
-    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    sd.BufferDesc.RefreshRate.Numerator = 30;
-    sd.BufferDesc.RefreshRate.Denominator = 1;
-    sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
-    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    sd.OutputWindow = hWnd;
-    sd.SampleDesc.Count = 1;
-    sd.SampleDesc.Quality = 0;
-    sd.Windowed = TRUE;
-    sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-
     D3D_FEATURE_LEVEL featureLevel{};
     const D3D_FEATURE_LEVEL featureLevelArray[2] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0};
 
@@ -115,13 +101,55 @@ bool create_device_d3d(HWND hWnd) {
             featureLevelArray, 2, D3D11_SDK_VERSION,
             &g_pd3dDevice, &featureLevel, &g_pd3dDeviceContext);
     }
+
     if (SUCCEEDED(hr)) {
-        hr = factory->CreateSwapChain(g_pd3dDevice, &sd, &g_pSwapChain);
+        hr = E_FAIL;
+        IDXGIFactory2* factory2 = nullptr;
+        if (SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(&factory2))) && factory2) {
+            DXGI_SWAP_CHAIN_DESC1 sd1{};
+            sd1.Width = 0;
+            sd1.Height = 0;
+            sd1.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            sd1.Stereo = FALSE;
+            sd1.SampleDesc.Count = 1;
+            sd1.SampleDesc.Quality = 0;
+            sd1.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            sd1.BufferCount = 2;
+            sd1.Scaling = DXGI_SCALING_STRETCH;
+            sd1.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+            sd1.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+            sd1.Flags = 0;
+
+            IDXGISwapChain1* sc1 = nullptr;
+            hr = factory2->CreateSwapChainForHwnd(g_pd3dDevice, hWnd, &sd1, nullptr, nullptr, &sc1);
+            if (SUCCEEDED(hr) && sc1) {
+                g_pSwapChain = sc1;
+            }
+            factory2->Release();
+        }
+        if (FAILED(hr) || !g_pSwapChain) {
+            DXGI_SWAP_CHAIN_DESC sd{};
+            sd.BufferCount = 2;
+            sd.BufferDesc.Width = 0;
+            sd.BufferDesc.Height = 0;
+            sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            sd.BufferDesc.RefreshRate.Numerator = 60;
+            sd.BufferDesc.RefreshRate.Denominator = 1;
+            sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+            sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            sd.OutputWindow = hWnd;
+            sd.SampleDesc.Count = 1;
+            sd.SampleDesc.Quality = 0;
+            sd.Windowed = TRUE;
+            sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+            hr = factory->CreateSwapChain(g_pd3dDevice, &sd, &g_pSwapChain);
+        }
     }
+
     if (chosen) chosen->Release();
     factory->Release();
 
-    if (FAILED(hr)) return false;
+    if (FAILED(hr) || !g_pSwapChain) return false;
     create_render_target();
     return true;
 }
@@ -145,8 +173,25 @@ void trim_ui_memory(bool trim_dxgi) {
 }
 
 LRESULT WINAPI wnd_proc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_MOUSEMOVE:
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONUP:
+        case WM_RBUTTONDOWN:
+        case WM_RBUTTONUP:
+        case WM_MOUSEWHEEL:
+        case WM_KEYDOWN:
+        case WM_CHAR:
+        case WM_SIZE:
+            g_last_input_ms = cl::ui::ui_now_ms();
+            break;
+        default: break;
+    }
+
     if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam)) return true;
     switch (msg) {
+        case kMsgUiWake:
+            return 0;
         case WM_SIZE:
             if (wParam == SIZE_MINIMIZED) return 0;
             g_ResizeWidth = LOWORD(lParam);
@@ -415,7 +460,7 @@ void render_sidebar(int& active_tab, size_t pending_count) {
     ImGui::PushStyleColor(ImGuiCol_Text, cl::ui::colors::Cyan);
     ImGui::TextUnformatted("  CONTROL LOCAL");
     ImGui::PopStyleColor();
-    ImGui::TextDisabled("  v1.2 | User-mode");
+    ImGui::TextDisabled("  v1.4 | User-mode");
     ImGui::Separator();
     ImGui::Spacing();
 
@@ -535,14 +580,6 @@ int cl::run_ui_main(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
     BOOL dark_mode = TRUE;
     DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark_mode, sizeof(dark_mode));
 
-    if (!create_device_d3d(hwnd)) {
-        cleanup_device_d3d();
-        DestroyWindow(hwnd);
-        UnregisterClassW(kWndClass, wc.hInstance);
-        if (hMutex) CloseHandle(hMutex);
-        return 1;
-    }
-
     g_ui_dpi_scale = query_ui_dpi_scale(hwnd);
     {
         HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
@@ -557,10 +594,17 @@ int cl::run_ui_main(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
             if (max_h > 480) win_h = (std::min)(win_h, max_h);
         }
         SetWindowPos(hwnd, nullptr, 0, 0, win_w, win_h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        g_ResizeWidth = 0;
+        g_ResizeHeight = 0;
     }
 
-    ShowWindow(hwnd, nCmdShow ? nCmdShow : SW_SHOWDEFAULT);
-    UpdateWindow(hwnd);
+    if (!create_device_d3d(hwnd)) {
+        cleanup_device_d3d();
+        DestroyWindow(hwnd);
+        UnregisterClassW(kWndClass, wc.hInstance);
+        if (hMutex) CloseHandle(hMutex);
+        return 1;
+    }
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -568,11 +612,23 @@ int cl::run_ui_main(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.IniFilename = nullptr;
 
+    ImFontGlyphRangesBuilder glyph_builder;
+    glyph_builder.AddRanges(io.Fonts->GetGlyphRangesVietnamese());
+    glyph_builder.AddText("\xC2\xB0\xE2\x9C\x93\xE2\x80\x94\xE2\x80\xA2\xE2\x80\xA6");
+    ImVector<ImWchar> glyph_ranges;
+    glyph_builder.BuildRanges(&glyph_ranges);
+
+    ImFontConfig font_cfg{};
+    font_cfg.OversampleH = 2;
+    font_cfg.OversampleV = 1;
+    font_cfg.PixelSnapH = true;
+
     ImFont* font = io.Fonts->AddFontFromFileTTF(
-        "C:\\Windows\\Fonts\\segoeui.ttf", 16.5f * g_ui_dpi_scale, nullptr, io.Fonts->GetGlyphRangesVietnamese());
+        "C:\\Windows\\Fonts\\segoeui.ttf", 16.5f * g_ui_dpi_scale, &font_cfg, glyph_ranges.Data);
     if (!font) {
         io.Fonts->AddFontDefault();
     }
+    io.Fonts->Build();
 
     apply_slate_theme();
     if (g_ui_dpi_scale > 1.01f) {
@@ -583,40 +639,14 @@ int cl::run_ui_main(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
     ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
 
     cl::ui::UiState ui_state;
+    ui_state.set_notify_hwnd(hwnd);
     ui_state.start();
+    ui_state.wait_first_snapshot(180);
 
-    bool done = false;
-    bool did_initial_trim = false;
-    bool was_focused = true;
-    int64_t last_unfocus_trim_ms = 0;
-    while (!done) {
-        auto frame_start = std::chrono::steady_clock::now();
-
-        MSG msg{};
-        while (PeekMessageW(&msg, nullptr, 0U, 0U, PM_REMOVE)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-            if (msg.message == WM_QUIT) done = true;
-        }
-        if (done) break;
-
-        if (IsIconic(hwnd)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            continue;
-        }
-
-        if (g_ResizeWidth != 0 && g_ResizeHeight != 0) {
-            cleanup_render_target();
-            g_pSwapChain->ResizeBuffers(0, g_ResizeWidth, g_ResizeHeight, DXGI_FORMAT_UNKNOWN, 0);
-            g_ResizeWidth = g_ResizeHeight = 0;
-            create_render_target();
-        }
-
+    auto render_frame = [&](const cl::ui::UiSnapshotData& snap) {
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
-
-        auto snap = ui_state.copy_snapshot();
 
         const ImGuiViewport* vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(vp->Pos);
@@ -662,26 +692,73 @@ int cl::run_ui_main(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
         g_pd3dDeviceContext->OMSetRenderTargets(1, &g_mainRenderTargetView, nullptr);
         g_pd3dDeviceContext->ClearRenderTargetView(g_mainRenderTargetView, clear_color);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-        g_pSwapChain->Present(0, 0);
+    };
 
-        bool focused = (GetForegroundWindow() == hwnd);
-        if (!did_initial_trim) {
-            trim_ui_memory(true);
-            did_initial_trim = true;
-        } else if (was_focused && !focused) {
-            int64_t now_ms = cl::ui::ui_now_ms();
-            if (now_ms - last_unfocus_trim_ms >= 30000) {
+    // Populate backbuffer before showing the window so Frame 1 never flashes blank or [OFFLINE]
+    {
+        auto first_snap = ui_state.snapshot();
+        render_frame(*first_snap);
+        g_pSwapChain->Present(0, 0);
+    }
+
+    g_last_input_ms = cl::ui::ui_now_ms();
+    ShowWindow(hwnd, nCmdShow ? nCmdShow : SW_SHOWDEFAULT);
+    UpdateWindow(hwnd);
+
+    bool done = false;
+    bool minimized_trimmed = false;
+    int64_t unfocused_since_ms = 0;
+    bool unfocused_trimmed = false;
+    while (!done) {
+        MSG msg{};
+        while (PeekMessageW(&msg, nullptr, 0U, 0U, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            if (msg.message == WM_QUIT) done = true;
+        }
+        if (done) break;
+
+        if (IsIconic(hwnd)) {
+            if (!minimized_trimmed) {
                 trim_ui_memory(false);
-                last_unfocus_trim_ms = now_ms;
+                minimized_trimmed = true;
+            }
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, 1000, QS_ALLINPUT);
+            continue;
+        }
+        minimized_trimmed = false;
+
+        if (g_ResizeWidth != 0 && g_ResizeHeight != 0) {
+            cleanup_render_target();
+            g_pSwapChain->ResizeBuffers(0, g_ResizeWidth, g_ResizeHeight, DXGI_FORMAT_UNKNOWN, 0);
+            g_ResizeWidth = g_ResizeHeight = 0;
+            create_render_target();
+        }
+
+        auto snap_ptr = ui_state.snapshot();
+        const auto& snap = *snap_ptr;
+        render_frame(snap);
+        g_pSwapChain->Present(1, 0);
+
+        int64_t now_ms = cl::ui::ui_now_ms();
+        bool focused = (GetForegroundWindow() == hwnd);
+        if (focused) {
+            unfocused_since_ms = 0;
+            unfocused_trimmed = false;
+        } else {
+            if (unfocused_since_ms == 0) unfocused_since_ms = now_ms;
+            if (!unfocused_trimmed && (now_ms - unfocused_since_ms) > 60000) {
+                trim_ui_memory(false);
+                unfocused_trimmed = true;
             }
         }
-        was_focused = focused;
 
-        int target_ms = focused ? 35 : 125; // ~28 FPS active, ~8 FPS unfocused
-        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - frame_start).count();
-        if (elapsed < target_ms) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(target_ms - elapsed));
+        bool interacting = (now_ms - g_last_input_ms) < 1500
+                           || snap.storage_status.running
+                           || snap.storage_status.ai_busy;
+        if (!interacting) {
+            DWORD wait_ms = focused ? 250 : 1000;
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, wait_ms, QS_ALLINPUT);
         }
     }
 

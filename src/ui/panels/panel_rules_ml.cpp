@@ -96,6 +96,61 @@ void render_settings_subtab(UiState& state, const UiSnapshotData& snap) {
     ImGui::Checkbox("4. Tự ẩn Mini Hardware Bar khi Fullscreen", &draft.hud_auto_hide_fullscreen);
     ImGui::EndChild();
 
+    ImGui::Spacing();
+
+    static bool uninstall_purge_data = false;
+    bool open_uninstall_modal = false;
+    ImGui::BeginChild("PermissionsAndUninstallCard", ImVec2(0.0f, 0.0f),
+                      ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+    ImGui::PushStyleColor(ImGuiCol_Text, colors::Cyan);
+    ImGui::TextUnformatted("Quyền chạy nền & Gỡ cài đặt");
+    ImGui::PopStyleColor();
+    ImGui::Separator();
+
+    bool autostart = snap.autostart_enabled;
+    if (ImGui::Checkbox("Tự khởi động & chạy nền cùng Windows", &autostart)) {
+        state.enqueue("set_autostart", {{"enabled", autostart}}, "set_autostart");
+    }
+    ImGui::SameLine(0.0f, 20.0f);
+    if (snap.elevated_task_installed) {
+        draw_badge("[Đã cấp quyền Admin]", colors::Green);
+    } else if (ImGui::SmallButton("Cấp quyền Admin (1 lần)")) {
+        state.enqueue("install_elevated_task", nlohmann::json::object(), "install_elevated_task");
+    }
+    ImGui::SameLine(0.0f, 20.0f);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.58f, 0.18f, 0.20f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.72f, 0.22f, 0.24f, 1.0f));
+    if (ImGui::SmallButton("Gỡ cài đặt...")) {
+        uninstall_purge_data = false;
+        open_uninstall_modal = true;
+    }
+    ImGui::PopStyleColor(2);
+    ImGui::EndChild();
+
+    if (open_uninstall_modal) {
+        ImGui::OpenPopup("Xác nhận gỡ cài đặt Control Local");
+    }
+    if (ImGui::BeginPopupModal("Xác nhận gỡ cài đặt Control Local", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextUnformatted("Control Local sẽ dừng dịch vụ nền, hủy tự khởi động, gỡ mục GPU Preferences");
+        ImGui::TextUnformatted("và xóa tác vụ Admin tùy chọn (nếu đã cài).");
+        ImGui::Spacing();
+        ImGui::Checkbox("Xóa cả cấu hình & nhật ký của Control Local", &uninstall_purge_data);
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.65f, 0.18f, 0.20f, 1.0f));
+        if (ImGui::Button("Gỡ cài đặt ngay")) {
+            state.enqueue("uninstall_app", {{"purge_data", uninstall_purge_data}}, "uninstall_app");
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::PopStyleColor();
+        ImGui::SameLine();
+        if (ImGui::Button("Hủy")) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
+    ImGui::Spacing();
+
     // Compact 1-row Tiny-ML strip
     const auto& s = snap.ml_stats;
     ImGui::BeginChild("TinyMlStrip", ImVec2(0.0f, 44.0f), ImGuiChildFlags_Borders,

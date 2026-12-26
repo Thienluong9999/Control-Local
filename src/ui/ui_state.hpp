@@ -7,10 +7,19 @@
 #include <cstdint>
 #include <ctime>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 #include <imgui.h>
 #include <nlohmann/json.hpp>
@@ -81,6 +90,7 @@ struct UiSnapshotData {
     uint64_t rules_sync_version = 0;
     bool hud_visible = false;
     bool elevated_task_installed = false;
+    bool autostart_enabled = false;
 
     std::vector<GpuPrefEntry> gpu_prefs;
     std::vector<StartupAppEntry> startup_apps;
@@ -186,7 +196,20 @@ public:
     void stop() {
         if (!running_.exchange(false)) return;
         cv_.notify_all();
+        first_snap_cv_.notify_all();
         if (worker_.joinable()) worker_.join();
+    }
+
+    void set_notify_hwnd(void* hwnd) {
+        std::lock_guard<std::mutex> lk(data_mtx_);
+        notify_hwnd_ = hwnd;
+    }
+
+    bool wait_first_snapshot(int timeout_ms = 180) {
+        std::unique_lock<std::mutex> lk(data_mtx_);
+        return first_snap_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [this]() {
+            return has_first_snap_ || !running_.load();
+        });
     }
 
     void enqueue(const std::string& cmd, const nlohmann::json& payload = nlohmann::json::object(),
@@ -230,10 +253,13 @@ public:
     }
 
     void push_toast(const std::string& text, bool ok = true, int duration_ms = 4000) {
-        std::lock_guard<std::mutex> lk(data_mtx_);
-        toast_.text = text;
-        toast_.ok = ok;
-        toast_.expire_ms = ui_now_ms() + duration_ms;
+        {
+            std::lock_guard<std::mutex> lk(data_mtx_);
+            toast_.text = text;
+            toast_.ok = ok;
+            toast_.expire_ms = ui_now_ms() + duration_ms;
+        }
+        post_wake();
     }
 
     ToastMessage get_toast() {
@@ -241,9 +267,13 @@ public:
         return toast_;
     }
 
-    UiSnapshotData copy_snapshot() {
+    std::shared_ptr<const UiSnapshotData> snapshot() const {
         std::lock_guard<std::mutex> lk(data_mtx_);
-        return data_;
+        return published_snap_;
+    }
+
+    UiSnapshotData copy_snapshot() const {
+        return *snapshot();
     }
 
     GameScanState copy_game_scan() {
@@ -262,53 +292,79 @@ public:
     }
 
 private:
+    static constexpr UINT kMsgUiWake = WM_APP + 10;
+
+    void publish_locked() {
+        published_snap_ = std::make_shared<UiSnapshotData>(data_);
+    }
+
+    void post_wake() const {
+        HWND hw = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(data_mtx_);
+            hw = static_cast<HWND>(notify_hwnd_);
+        }
+        if (hw) {
+            PostMessageW(hw, kMsgUiWake, 0, 0);
+        }
+    }
+
     void parse_snapshot(const nlohmann::json& d) {
         try {
-            std::lock_guard<std::mutex> lk(data_mtx_);
-            data_.connected = true;
-            data_.last_update_ms = ui_now_ms();
-            data_.last_error.clear();
+            {
+                std::lock_guard<std::mutex> lk(data_mtx_);
+                data_.connected = true;
+                data_.last_update_ms = ui_now_ms();
+                data_.last_error.clear();
 
-            if (auto it = d.find("telemetry"); it != d.end() && it->is_object()) {
-                it->get_to(data_.telemetry);
-                data_.cpu_hist.push(static_cast<float>(data_.telemetry.cpu_pct));
-                data_.cpu_temp_hist.push(static_cast<float>(data_.telemetry.cpu_temp_c));
-                data_.ram_hist.push(static_cast<float>(data_.telemetry.ram_used_gb));
-                data_.rtx_temp_hist.push(static_cast<float>(data_.telemetry.rtx_temp_c));
-                data_.rtx_power_hist.push(static_cast<float>(data_.telemetry.rtx_power_w));
-                data_.rtx_vram_hist.push(static_cast<float>(data_.telemetry.rtx_vram_used_mb));
-                data_.igpu_hist.push(static_cast<float>(data_.telemetry.igpu_util_pct));
+                if (auto it = d.find("telemetry"); it != d.end() && it->is_object()) {
+                    it->get_to(data_.telemetry);
+                    data_.cpu_hist.push(static_cast<float>(data_.telemetry.cpu_pct));
+                    data_.cpu_temp_hist.push(static_cast<float>(data_.telemetry.cpu_temp_c));
+                    data_.ram_hist.push(static_cast<float>(data_.telemetry.ram_used_gb));
+                    data_.rtx_temp_hist.push(static_cast<float>(data_.telemetry.rtx_temp_c));
+                    data_.rtx_power_hist.push(static_cast<float>(data_.telemetry.rtx_power_w));
+                    data_.rtx_vram_hist.push(static_cast<float>(data_.telemetry.rtx_vram_used_mb));
+                    data_.igpu_hist.push(static_cast<float>(data_.telemetry.igpu_util_pct));
+                }
+                if (auto it = d.find("top_processes"); it != d.end() && it->is_array()) {
+                    data_.top_processes = it->get<std::vector<ProcessInfo>>();
+                }
+                if (auto it = d.find("pending_approvals"); it != d.end() && it->is_array()) {
+                    data_.pending_approvals = it->get<std::vector<PendingProposal>>();
+                }
+                if (auto it = d.find("active_mode"); it != d.end()) {
+                    it->get_to(data_.active_mode);
+                }
+                if (auto it = d.find("ml_decision"); it != d.end() && it->is_object()) {
+                    it->get_to(data_.ml_decision);
+                }
+                if (auto it = d.find("ml_stats"); it != d.end() && it->is_object()) {
+                    it->get_to(data_.ml_stats);
+                }
+                if (auto it = d.find("app_profiles"); it != d.end() && it->is_array()) {
+                    data_.app_profiles = it->get<std::vector<AppProfile>>();
+                }
+                if (auto it = d.find("audit_recent"); it != d.end() && it->is_array()) {
+                    data_.audit_recent = it->get<std::vector<AuditEntry>>();
+                }
+                if (auto it = d.find("rules"); it != d.end() && it->is_object()) {
+                    it->get_to(data_.rules);
+                }
+                if (auto it = d.find("hud_visible"); it != d.end() && it->is_boolean()) {
+                    data_.hud_visible = it->get<bool>();
+                }
+                if (auto it = d.find("elevated_task_installed"); it != d.end() && it->is_boolean()) {
+                    data_.elevated_task_installed = it->get<bool>();
+                }
+                if (auto it = d.find("autostart_enabled"); it != d.end() && it->is_boolean()) {
+                    data_.autostart_enabled = it->get<bool>();
+                }
+                has_first_snap_ = true;
+                publish_locked();
             }
-            if (auto it = d.find("top_processes"); it != d.end() && it->is_array()) {
-                data_.top_processes = it->get<std::vector<ProcessInfo>>();
-            }
-            if (auto it = d.find("pending_approvals"); it != d.end() && it->is_array()) {
-                data_.pending_approvals = it->get<std::vector<PendingProposal>>();
-            }
-            if (auto it = d.find("active_mode"); it != d.end()) {
-                it->get_to(data_.active_mode);
-            }
-            if (auto it = d.find("ml_decision"); it != d.end() && it->is_object()) {
-                it->get_to(data_.ml_decision);
-            }
-            if (auto it = d.find("ml_stats"); it != d.end() && it->is_object()) {
-                it->get_to(data_.ml_stats);
-            }
-            if (auto it = d.find("app_profiles"); it != d.end() && it->is_array()) {
-                data_.app_profiles = it->get<std::vector<AppProfile>>();
-            }
-            if (auto it = d.find("audit_recent"); it != d.end() && it->is_array()) {
-                data_.audit_recent = it->get<std::vector<AuditEntry>>();
-            }
-            if (auto it = d.find("rules"); it != d.end() && it->is_object()) {
-                it->get_to(data_.rules);
-            }
-            if (auto it = d.find("hud_visible"); it != d.end() && it->is_boolean()) {
-                data_.hud_visible = it->get<bool>();
-            }
-            if (auto it = d.find("elevated_task_installed"); it != d.end() && it->is_boolean()) {
-                data_.elevated_task_installed = it->get<bool>();
-            }
+            first_snap_cv_.notify_all();
+            post_wake();
         } catch (const std::exception& e) {
             push_toast(std::string("Lỗi parse snapshot: ") + e.what(), false);
         }
@@ -316,19 +372,23 @@ private:
 
     void parse_extras(const nlohmann::json& d) {
         try {
-            std::lock_guard<std::mutex> lk(data_mtx_);
-            if (auto it = d.find("gpu_prefs"); it != d.end() && it->is_array()) {
-                data_.gpu_prefs = it->get<std::vector<GpuPrefEntry>>();
+            {
+                std::lock_guard<std::mutex> lk(data_mtx_);
+                if (auto it = d.find("gpu_prefs"); it != d.end() && it->is_array()) {
+                    data_.gpu_prefs = it->get<std::vector<GpuPrefEntry>>();
+                }
+                if (auto it = d.find("startup_apps"); it != d.end() && it->is_array()) {
+                    data_.startup_apps = it->get<std::vector<StartupAppEntry>>();
+                }
+                if (auto it = d.find("services"); it != d.end() && it->is_array()) {
+                    data_.services = it->get<std::vector<ServiceStatus>>();
+                }
+                if (auto it = d.find("ai_profiles"); it != d.end() && it->is_object()) {
+                    it->get_to(data_.ai_profiles);
+                }
+                publish_locked();
             }
-            if (auto it = d.find("startup_apps"); it != d.end() && it->is_array()) {
-                data_.startup_apps = it->get<std::vector<StartupAppEntry>>();
-            }
-            if (auto it = d.find("services"); it != d.end() && it->is_array()) {
-                data_.services = it->get<std::vector<ServiceStatus>>();
-            }
-            if (auto it = d.find("ai_profiles"); it != d.end() && it->is_object()) {
-                it->get_to(data_.ai_profiles);
-            }
+            post_wake();
         } catch (const std::exception& e) {
             push_toast(std::string("Lỗi parse extras: ") + e.what(), false);
         }
@@ -350,14 +410,17 @@ private:
                     try {
                         auto arr = nlohmann::json::parse(res.message);
                         if (arr.is_array()) {
-                            std::lock_guard<std::mutex> lk(data_mtx_);
-                            game_scan_.results = arr.get<std::vector<std::string>>();
-                            game_scan_.selected.assign(game_scan_.results.size(), 1u);
-                            game_scan_.last_dir = c.payload.value("target", "");
-                            game_scan_.open = true;
-                            toast_.text = "Tìm thấy " + std::to_string(game_scan_.results.size()) + " file .exe";
-                            toast_.ok = true;
-                            toast_.expire_ms = ui_now_ms() + 4000;
+                            {
+                                std::lock_guard<std::mutex> lk(data_mtx_);
+                                game_scan_.results = arr.get<std::vector<std::string>>();
+                                game_scan_.selected.assign(game_scan_.results.size(), 1u);
+                                game_scan_.last_dir = c.payload.value("target", "");
+                                game_scan_.open = true;
+                                toast_.text = "Tìm thấy " + std::to_string(game_scan_.results.size()) + " file .exe";
+                                toast_.ok = true;
+                                toast_.expire_ms = ui_now_ms() + 4000;
+                            }
+                            post_wake();
                             return;
                         }
                     } catch (...) {}
@@ -404,8 +467,35 @@ private:
                 {
                     std::lock_guard<std::mutex> lk(data_mtx_);
                     data_.hud_visible = vis;
+                    publish_locked();
                 }
                 push_toast(vis ? "Đã hiện Mini Hardware Bar" : "Đã ẩn Mini Hardware Bar", true);
+                return;
+            }
+            if (c.cmd == "set_autostart") {
+                bool en = data.value("autostart_enabled", false);
+                {
+                    std::lock_guard<std::mutex> lk(data_mtx_);
+                    data_.autostart_enabled = en;
+                    publish_locked();
+                }
+                push_toast(en ? "Đã bật tự khởi động cùng Windows" : "Đã tắt tự khởi động cùng Windows", true);
+                return;
+            }
+            if (c.cmd == "install_elevated_task") {
+                bool ok = data.value("started", false);
+                std::string msg = data.value("message", ok ? "Đã mở hộp thoại cấp quyền Admin (UAC)" : "Không thể mở UAC để cài Elevated Task");
+                push_toast(msg, ok);
+                return;
+            }
+            if (c.cmd == "uninstall_app") {
+                bool ok = data.value("started", false);
+                std::string msg = data.value("message", ok ? "Đã khởi chạy trình gỡ cài đặt Control Local" : "Không thể khởi chạy gỡ cài đặt");
+                push_toast(msg, ok);
+                return;
+            }
+            if (c.cmd == "open_permissions_dialog") {
+                push_toast("Đã mở hộp thoại Thiết lập quyền", true);
                 return;
             }
             if (c.cmd == "retrain_ml" || c.cmd == "trigger_ai_classify") {
@@ -417,6 +507,7 @@ private:
                     std::lock_guard<std::mutex> lk(data_mtx_);
                     it->get_to(data_.rules);
                     ++data_.rules_sync_version;
+                    publish_locked();
                 }
                 push_toast("Đã tự cân chỉnh ngưỡng theo cấu hình máy", true);
                 return;
@@ -426,6 +517,7 @@ private:
                     std::lock_guard<std::mutex> lk(data_mtx_);
                     it->get_to(data_.rules);
                     ++data_.rules_sync_version;
+                    publish_locked();
                 }
                 push_toast("Đã lưu cài đặt", true);
                 return;
@@ -481,9 +573,18 @@ private:
                     parse_snapshot(resp.value("data", nlohmann::json::object()));
                     next_snap_ms = ui_now_ms() + 1000;
                 } else {
-                    std::lock_guard<std::mutex> lk(data_mtx_);
-                    data_.connected = false;
-                    data_.last_error = resp.value("error", "Mất kết nối với dịch vụ nền ControlLocal.exe");
+                    std::string err = resp.value("error", "Mất kết nối với dịch vụ nền ControlLocal.exe");
+                    bool changed = false;
+                    {
+                        std::lock_guard<std::mutex> lk(data_mtx_);
+                        if (data_.connected || data_.last_error != err) {
+                            data_.connected = false;
+                            data_.last_error = std::move(err);
+                            publish_locked();
+                            changed = true;
+                        }
+                    }
+                    if (changed) post_wake();
                     next_snap_ms = ui_now_ms() + 1500;
                 }
             }
@@ -509,9 +610,13 @@ private:
                 if (resp.value("ok", false)) {
                     try {
                         StorageScanStatus st = resp.value("data", nlohmann::json::object()).get<StorageScanStatus>();
-                        std::lock_guard<std::mutex> lk(data_mtx_);
-                        data_.storage_status = std::move(st);
-                        storage_busy = data_.storage_status.running || data_.storage_status.ai_busy;
+                        {
+                            std::lock_guard<std::mutex> lk(data_mtx_);
+                            data_.storage_status = std::move(st);
+                            storage_busy = data_.storage_status.running || data_.storage_status.ai_busy;
+                            publish_locked();
+                        }
+                        post_wake();
                     } catch (...) {}
                 }
                 next_storage_ms = ui_now_ms() + (storage_busy ? 450 : 2500);
@@ -534,8 +639,12 @@ private:
     std::condition_variable cv_;
     std::deque<IpcCommand> cmd_queue_;
 
-    std::mutex data_mtx_;
+    mutable std::mutex data_mtx_;
+    std::condition_variable first_snap_cv_;
+    bool has_first_snap_ = false;
+    void* notify_hwnd_ = nullptr;
     UiSnapshotData data_;
+    std::shared_ptr<const UiSnapshotData> published_snap_ = std::make_shared<UiSnapshotData>();
     ToastMessage toast_;
     GameScanState game_scan_;
 };

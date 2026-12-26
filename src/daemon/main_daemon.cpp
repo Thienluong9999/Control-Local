@@ -59,6 +59,7 @@ struct DaemonApp {
     MlDecision ml_decision;
     OperatingMode active_mode = OperatingMode::Auto;
     bool elevated_task_installed = false;
+    bool autostart_enabled = false;
     bool retrain_in_progress = false;
     std::string last_retrain_status = "idle";
     bool bg_group_paused = false;
@@ -76,7 +77,6 @@ struct DaemonApp {
     bool self_shed_active = false;
     int64_t last_auto_trim_ms = 0;
     int64_t last_thermal_alert_ms = 0;
-    int64_t last_self_trim_ms = 0;
     int64_t last_profile_save_ms = 0;
     int64_t last_proc_poll_ms = 0;
     int64_t last_task_check_ms = 0;
@@ -248,6 +248,7 @@ struct DaemonApp {
 
         ai_bridge = std::make_unique<AiBridge>(cfg.root, safety.get(), profiler.get());
         elevated_task_installed = win::is_elevated_task_installed();
+        autostart_enabled = win::is_autostart_enabled();
 
         auto paused = win::read_json_file(paused_path);
         bg_group_paused = paused && paused->is_array() && !paused->empty();
@@ -311,17 +312,62 @@ struct DaemonApp {
             }
             save_rules_config(cfg.root, updated);
         };
+        tcb.on_toggle_autostart = [this](bool enabled) {
+            apply_autostart(enabled);
+        };
+        tcb.on_install_elevated_task = [this]() {
+            if (win::is_elevated_task_installed()) {
+                {
+                    std::lock_guard<std::mutex> lk(state_mtx);
+                    elevated_task_installed = true;
+                }
+                push_hud_state_now();
+                return;
+            }
+            if (!win::launch_self_elevated_arg(L"--install-task")) {
+                tray.show_notification("Control Local", "Could not start UAC prompt to install admin task.");
+            }
+        };
+        tcb.on_permissions_applied = [this](bool apply_changes, bool enable_autostart, bool install_admin, bool mark_done) {
+            if (apply_changes) {
+                apply_autostart(enable_autostart);
+                if (install_admin && !win::is_elevated_task_installed()) {
+                    if (!win::launch_self_elevated_arg(L"--install-task")) {
+                        tray.show_notification("Control Local", "Could not start UAC prompt to install admin task.");
+                    }
+                }
+            }
+            if (mark_done) {
+                RulesConfig updated;
+                {
+                    std::lock_guard<std::mutex> lk(state_mtx);
+                    cfg.rules.onboarding_done = true;
+                    updated = cfg.rules;
+                }
+                save_rules_config(cfg.root, updated);
+            }
+            push_hud_state_now();
+        };
+        tcb.on_uninstall = [this]() {
+            launch_uninstaller(false, false);
+        };
         tcb.on_quit = [this]() { tray.request_quit(); };
         std::string init_edge;
         int init_x = -1;
         int init_y = -1;
+        bool onboarding_done = false;
         {
             std::lock_guard<std::mutex> lk(state_mtx);
             init_edge = cfg.rules.hud_dock_edge;
             init_x = cfg.rules.hud_pos_x;
             init_y = cfg.rules.hud_pos_y;
+            onboarding_done = cfg.rules.onboarding_done;
         }
         tray.init(GetModuleHandleW(nullptr), std::move(tcb), init_edge, init_x, init_y);
+        push_hud_state_now();
+        if (!onboarding_done) {
+            tray.schedule_first_run_dialog();
+        }
 
         worker_thread = std::thread([this]() { telemetry_loop(); });
         return true;
@@ -341,14 +387,44 @@ struct DaemonApp {
         if (profiler) profiler->save();
     }
 
+    void apply_autostart(bool enabled) {
+        bool ok = win::set_autostart_enabled(enabled);
+        bool actual = win::is_autostart_enabled();
+        {
+            std::lock_guard<std::mutex> lk(state_mtx);
+            autostart_enabled = actual;
+        }
+        push_hud_state_now();
+        if (!ok) {
+            tray.show_notification("Control Local", "Failed to update Windows auto-start entry.");
+        }
+    }
+
+    bool launch_uninstaller(bool confirmed, bool purge_data) {
+        auto exe = win::self_exe_path();
+        if (exe.empty()) return false;
+        std::wstring cmd = L"\"" + exe.wstring() + L"\" --uninstall";
+        if (confirmed) cmd += L" --confirmed";
+        if (purge_data) cmd += L" --purge-data";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                            exe.parent_path().c_str(), &si, &pi)) {
+            return false;
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return true;
+    }
+
     void launch_ui(const std::string& extra_args = "") {
-        wchar_t self_buf[MAX_PATH * 4]{};
-        DWORD n = GetModuleFileNameW(nullptr, self_buf, static_cast<DWORD>(std::size(self_buf)));
-        if (n == 0) {
+        auto self = win::self_exe_path();
+        if (self.empty()) {
             tray.show_notification("Control Local", "Failed to locate ControlLocal.exe.");
             return;
         }
-        std::wstring cmd = L"\"" + std::wstring(self_buf, n) + L"\" --ui";
+        std::wstring cmd = L"\"" + self.wstring() + L"\" --ui";
         if (!extra_args.empty()) {
             cmd += L" " + win::utf8_to_wide(extra_args);
         }
@@ -402,6 +478,8 @@ struct DaemonApp {
             hs.thermal_warn_c = cfg.rules.thermal_warn_c;
             hs.ram_is_flex_dual = cfg.rules.ram_is_flex_dual;
             hs.ram_dual_channel_limit_gb = cfg.rules.ram_dual_channel_limit_gb;
+            hs.autostart_enabled = autostart_enabled;
+            hs.elevated_installed = elevated_task_installed;
         }
         hs.pending_count = safety ? safety->list_pending().size() : 0;
         hs.hud_visible = tray.is_hud_visible();
@@ -550,6 +628,7 @@ struct DaemonApp {
             OperatingMode mode;
             RulesConfig rules;
             bool task_ok = false;
+            bool auto_ok = false;
             {
                 std::lock_guard<std::mutex> lk(state_mtx);
                 snap = telemetry;
@@ -558,6 +637,7 @@ struct DaemonApp {
                 mode = active_mode;
                 rules = cfg.rules;
                 task_ok = elevated_task_installed;
+                auto_ok = autostart_enabled;
             }
             if (procs.size() > 80) procs.resize(80);
             auto profiles = profiler->list_all();
@@ -575,22 +655,25 @@ struct DaemonApp {
                 {"audit_recent", audits},
                 {"rules", rules},
                 {"hud_visible", tray.is_hud_visible()},
-                {"elevated_task_installed", task_ok}
+                {"elevated_task_installed", task_ok},
+                {"autostart_enabled", auto_ok}
             };
             // Keep framed IPC payload safely below kMaxFrameBytes (524288)
-            constexpr size_t kSafeSnapshotBytes = 480000;
-            if (data.dump().size() > kSafeSnapshotBytes) {
-                while (audits.size() > 20 && data.dump().size() > kSafeSnapshotBytes) {
-                    audits.resize(audits.size() / 2);
-                    data["audit_recent"] = audits;
-                }
-                while (profiles.size() > 25 && data.dump().size() > kSafeSnapshotBytes) {
-                    profiles.resize(profiles.size() / 2);
-                    data["app_profiles"] = profiles;
-                }
-                while (procs.size() > 30 && data.dump().size() > kSafeSnapshotBytes) {
-                    procs.resize(procs.size() / 2);
-                    data["top_processes"] = procs;
+            if (procs.size() + profiles.size() + audits.size() > 200) {
+                constexpr size_t kSafeSnapshotBytes = 480000;
+                if (data.dump().size() > kSafeSnapshotBytes) {
+                    while (audits.size() > 20 && data.dump().size() > kSafeSnapshotBytes) {
+                        audits.resize(audits.size() / 2);
+                        data["audit_recent"] = audits;
+                    }
+                    while (profiles.size() > 25 && data.dump().size() > kSafeSnapshotBytes) {
+                        profiles.resize(profiles.size() / 2);
+                        data["app_profiles"] = profiles;
+                    }
+                    while (procs.size() > 30 && data.dump().size() > kSafeSnapshotBytes) {
+                        procs.resize(procs.size() / 2);
+                        data["top_processes"] = procs;
+                    }
                 }
             }
             return ok_resp(std::move(data));
@@ -714,10 +797,11 @@ struct DaemonApp {
             }
             RulesConfig rules = payload.get<RulesConfig>();
             rules.auto_calibrated = true;
-            // HUD dock geometry is owned solely by on_hud_dock_changed so stale UI drafts never overwrite it
+            // Preserve daemon-owned HUD dock geometry and onboarding state
             rules.hud_dock_edge = cur.hud_dock_edge;
             rules.hud_pos_x = cur.hud_pos_x;
             rules.hud_pos_y = cur.hud_pos_y;
+            rules.onboarding_done = cur.onboarding_done;
             save_rules_config(cfg.root, rules);
             {
                 std::lock_guard<std::mutex> lk(state_mtx);
@@ -876,6 +960,48 @@ struct DaemonApp {
             return ok_resp({{"started", true}, {"message", "On-demand AI storage advisor started"}});
         }
 
+        if (cmd == "set_autostart") {
+            bool enabled = json_param(payload, "enabled", false);
+            win::set_autostart_enabled(enabled);
+            bool actual = win::is_autostart_enabled();
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                autostart_enabled = actual;
+            }
+            push_hud_state_now();
+            return ok_resp({{"autostart_enabled", actual}});
+        }
+
+        if (cmd == "install_elevated_task") {
+            if (win::is_elevated_task_installed()) {
+                {
+                    std::lock_guard<std::mutex> lk(state_mtx);
+                    elevated_task_installed = true;
+                }
+                push_hud_state_now();
+                return ok_resp({{"started", true}, {"message", "Admin task is already installed"}});
+            }
+            bool started = win::launch_self_elevated_arg(L"--install-task");
+            return ok_resp({
+                {"started", started},
+                {"message", started ? "UAC prompt launched to install ControlLocalElevated" : "Failed to launch UAC prompt"}
+            });
+        }
+
+        if (cmd == "open_permissions_dialog") {
+            tray.open_permissions_dialog();
+            return ok_resp({{"opened", true}});
+        }
+
+        if (cmd == "uninstall_app") {
+            bool purge = json_param(payload, "purge_data", false);
+            bool started = launch_uninstaller(true, purge);
+            return ok_resp({
+                {"started", started},
+                {"message", started ? "Uninstaller launched" : "Failed to launch uninstaller"}
+            });
+        }
+
         return err_resp("Unknown IPC command: " + cmd);
     }
 
@@ -887,13 +1013,18 @@ struct DaemonApp {
 
         std::unordered_map<uint32_t, double> pid_vram;
         std::vector<ProcessInfo> cached_procs;
-        int64_t prev_tick_ms = win::now_epoch_ms();
+        int64_t startup_ms = win::now_epoch_ms();
+        bool did_initial_trim = false;
+        int64_t prev_tick_ms = startup_ms;
 
         while (!stop_flag.load()) {
             int64_t now = win::now_epoch_ms();
             double elapsed_mins = static_cast<double>(std::max<int64_t>(0, now - prev_tick_ms)) / 60000.0;
             elapsed_mins = std::min(elapsed_mins, 0.25);
             prev_tick_ms = now;
+
+            int64_t last_ipc = ipc_server.last_client_activity_ms();
+            bool ui_active = (last_ipc > 0 && (now - last_ipc) < 10000);
 
             RulesConfig rules;
             OperatingMode mode;
@@ -908,7 +1039,7 @@ struct DaemonApp {
             double dual_ref = (rules.ram_is_flex_dual && rules.ram_dual_channel_limit_gb > 1.0)
                                   ? rules.ram_dual_channel_limit_gb
                                   : rules.ram_warn_gb;
-            wt.poll_system(snap, dual_ref);
+            wt.poll_system(snap, dual_ref, ui_active);
 
             // First-run hardware auto-calibration once real RAM/VRAM are sampled
             if (!rules.auto_calibrated && snap.ram_total_gb > 1.0) {
@@ -935,16 +1066,22 @@ struct DaemonApp {
                 snap.fg_app_class = fg_app_class_from_string(profiler->get_category(snap.fg_exe_path));
             }
 
-            int proc_interval = self_shed_active ? rules.poll_interval_shed_ms : 2000;
+            int proc_interval = self_shed_active ? rules.poll_interval_shed_ms : (ui_active ? 2000 : 5000);
             if (last_proc_poll_ms == 0 || (now - last_proc_poll_ms) >= proc_interval) {
                 last_proc_poll_ms = now;
                 cached_procs = wt.poll_processes(snap, pid_vram, 100);
+                const auto gpu_prefs = win::load_all_user_gpu_prefs();
                 for (auto& p : cached_procs) {
                     p.is_system_protected = safety->is_protected_process(p.pid, p.exe_path, snap.fg_pid, snap.fg_exe_path, false);
                     p.user_pinned = !p.exe_path.empty() && profiler->is_user_pinned(p.exe_path);
                     p.category = p.exe_path.empty() ? "unknown" : profiler->get_category(p.exe_path);
                     p.bg_policy = p.exe_path.empty() ? "keep_alive" : profiler->get_bg_policy(p.exe_path);
-                    p.gpu_pref = p.exe_path.empty() ? 0 : win::get_user_gpu_pref_raw(p.exe_path);
+                    if (p.exe_path.empty()) {
+                        p.gpu_pref = 0;
+                    } else {
+                        auto it = gpu_prefs.find(win::canonical_path(p.exe_path));
+                        p.gpu_pref = (it != gpu_prefs.end()) ? it->second : 0;
+                    }
                 }
                 profiler->observe_processes(cached_procs, snap, elapsed_mins);
             }
@@ -1020,8 +1157,7 @@ struct DaemonApp {
                     self_shed_active = true;
                     // Cancel any active storage scan/search immediately on SELF_SHED
                     storage_scanner.cancel();
-                    // Close cl_ui.exe gracefully ONLY if an IPC client connected previously and has been idle > 30s
-                    int64_t last_ipc = ipc_server.last_client_activity_ms();
+                    // Close UI gracefully ONLY if an IPC client connected previously and has been idle > 30s
                     if (last_ipc > 0 && (now - last_ipc) > 30000) {
                         close_ui_gracefully();
                     }
@@ -1083,19 +1219,25 @@ struct DaemonApp {
                 last_profile_save_ms = now;
                 profiler->save();
             }
-            if (last_task_check_ms == 0 || (now - last_task_check_ms) > 30000) {
+            if (last_task_check_ms == 0 || (now - last_task_check_ms) > 5000) {
                 last_task_check_ms = now;
                 bool installed = win::is_elevated_task_installed();
+                bool auto_on = win::is_autostart_enabled();
                 std::lock_guard<std::mutex> lk(state_mtx);
                 elevated_task_installed = installed;
+                autostart_enabled = auto_on;
             }
 
             size_t pending_n = safety->list_pending().size();
+            bool cur_task_ok = false;
+            bool cur_auto_ok = false;
             {
                 std::lock_guard<std::mutex> lk(state_mtx);
                 telemetry = snap;
                 top_processes = cached_procs;
                 ml_decision = dec;
+                cur_task_ok = elevated_task_installed;
+                cur_auto_ok = autostart_enabled;
             }
 
             HudState hs;
@@ -1111,10 +1253,12 @@ struct DaemonApp {
             hs.thermal_warn_c = rules.thermal_warn_c;
             hs.ram_is_flex_dual = rules.ram_is_flex_dual;
             hs.ram_dual_channel_limit_gb = rules.ram_dual_channel_limit_gb;
+            hs.autostart_enabled = cur_auto_ok;
+            hs.elevated_installed = cur_task_ok;
             tray.update_state(hs);
 
-            if (last_self_trim_ms == 0 || (now - last_self_trim_ms) >= 20000) {
-                last_self_trim_ms = now;
+            if (!did_initial_trim && (now - startup_ms) >= 3000) {
+                did_initial_trim = true;
                 EmptyWorkingSet(GetCurrentProcess());
             }
 

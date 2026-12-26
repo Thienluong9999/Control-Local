@@ -10,11 +10,19 @@
 
 ## Key Features
 
-- **Single-EXE Multi-Call Design & Ultra-Low Footprint:**
-  - Ships as **one standalone native binary: `ControlLocal.exe`** (static `/MT` CRT, zero VC++ Redistributables required), dispatching into 3 isolated runtime roles via CLI flags while delay-loading DX11/UI DLLs:
-  - **Background Daemon (`ControlLocal.exe` / `--daemon`):** idles around **~6–10 MB RAM** and **0 MiB dGPU VRAM** (headless, zero polling waste, DX11 never loaded). Double-clicking `ControlLocal.exe` while the daemon is already running automatically opens/focuses the Dashboard.
-  - **Dashboard UI (`ControlLocal.exe --ui`):** runs only when you open the Dashboard, rendered on the **integrated GPU** via DirectX 11 + Dear ImGui, and exits cleanly when closed (**0 MB retained RAM**).
+- **Single-EXE Multi-Call Design & Ultra-Low Footprint (v1.4.0):**
+  - Ships as **one standalone native binary: `ControlLocal.exe`** (static `/MT` CRT, zero VC++ Redistributables required), dispatching into isolated runtime roles via CLI flags (`--daemon`, `--ui`, `--elevated`, `--install-task`, `--uninstall`) while delay-loading DX11/UI DLLs:
+  - **Background Daemon (`ControlLocal.exe` / `--daemon`):** idles around **~8–14 MB RAM**, **`< 0.5%` CPU idle**, and **0 MiB dGPU VRAM** (headless, DX11 never loaded, zero periodic `EmptyWorkingSet` page-fault thrashing, zero periodic `schtasks.exe` spawning). Double-clicking `ControlLocal.exe` while the daemon is already running automatically opens/focuses the Dashboard.
+  - **Dashboard UI (`ControlLocal.exe --ui`):** instant launch with a pre-rendered live Frame 1 (no white flash or `[OFFLINE]` blink), smooth **60 FPS VSync Flip-Model DX11** (`DXGI_SWAP_EFFECT_FLIP_DISCARD`) rendered on the **Intel/AMD integrated GPU** with event-driven idle (`MsgWaitForMultipleObjects`, **`< 0.5%` CPU** when still), and exits cleanly when closed (**0 MB retained RAM**).
   - **Elevated Helper (`ControlLocal.exe --elevated --from-task`):** runs only on demand via a 1-time Scheduled Task and exits immediately (**0 MB retained RAM**).
+  - **Zero-Command First-Run Setup & Permissions Dialog:** on first launch, `ControlLocal.exe` opens a compact permissions window where you can tick **Auto-start & run in background with Windows** (~8 MB RAM, 0 MiB VRAM, no Admin needed) and optionally enable the **1-time Admin Helper** (Read-Only MFT Deep Scan & Standby Purge, 1 UAC prompt) — without pasting any PowerShell commands. You can re-open or toggle permissions anytime from the System Tray **`Quyền & Hệ thống`** submenu or Dashboard **`Cài đặt`**.
+- **v1.4.0 Performance Highlights:**
+  - **Instant Launch & Pre-Rendered Live Frame 1:** waits briefly for the initial live snapshot before showing the window, eliminating blank flashes and `[OFFLINE]` flickers.
+  - **Smooth 60 FPS VSync Flip-Model DX11 on iGPU:** adaptive event-driven rendering sleeps with `MsgWaitForMultipleObjects` when idle (`< 0.5%` CPU) and wakes in `< 1 ms` on input or new telemetry.
+  - **Persistent Keep-Alive Named Pipe IPC:** reuses a single overlapped pipe connection per Dashboard session (sub-3 ms round-trips, minimal thread/handle churn).
+  - **Lazy On-Demand PDH iGPU Telemetry:** `\GPU Engine(*)` is only collected while the Dashboard is open; when closed, the daemon skips the expensive PDH enumeration completely.
+  - **Zero Periodic `EmptyWorkingSet` Thrashing:** removed the 20 s daemon working-set purge loop and post-Frame-1 UI trim so scrolling, interaction, and background operation stay jitter-free.
+  - **Single-Read Registry & Zero-Spawn Task Checks:** reads `UserGpuPreferences` once per scan cycle and checks `ControlLocalElevated` presence via `GetFileAttributesW` instead of spawning `schtasks.exe`.
 - **Automatic First-Run Hardware Calibration & Cross-PC Telemetry:**
   - On first launch, Control Local detects your machine's real physical RAM and dGPU VRAM and automatically calibrates safe thresholds (`ram_warn_gb = 70%`, `ram_critical_gb = 88%`, plus `self_shed_ram_free_gb`, `wake_ai_min_ram_free_gb`, and `wake_ai_min_vram_free_mb`).
   - Calibrated values and Mini Bar dock preferences are saved to gitignored **`config/rules.local.json`**, so upgrades and Git pulls never overwrite your machine's settings.
@@ -71,14 +79,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\package_release.ps1
 ```
 This packages the binaries, public templates, and scripts while excluding local overrides (`config/rules.local.json`, `config/ai_profiles.local.json`), logs, and runtime state.
 
-### Start Control Local
-- Launch `build\ControlLocal.exe` (or double-click `ControlLocal.exe` in a portable folder) to start the background tray icon and Mini Hardware Bar.
+### Start Control Local & Zero-Command First-Run Setup
+- Launch `build\ControlLocal.exe` (or double-click `ControlLocal.exe` in a portable folder). On **first launch**, a compact **First-Run Setup & Permissions Dialog** opens automatically so you can tick:
+  - **Auto-start & run in background with Windows** (~8 MB RAM, 0 MiB VRAM, no Admin required).
+  - **Optional 1-time Admin Helper** (enables Read-Only MFT Deep Scan & Standby Purge with a single UAC prompt).
+- No PowerShell commands are required. You can re-open or toggle these permissions anytime from the System Tray **`Quyền & Hệ thống`** submenu or Dashboard **`Cài đặt`**.
 - Double-click `ControlLocal.exe` again anytime, click **UI** on the Mini Bar, or right-click the tray icon -> **Mở Full UI** (or run `build\ControlLocal.exe --ui`).
 
 ### Always Run with Windows (Auto-Start on Logon)
-To have **Control Local** start silently in the background every time you sign into Windows (only the daemon process `ControlLocal.exe --daemon` runs at ~5–10 MB RAM, **0 MiB dGPU VRAM**; `--ui` only opens when you need it):
+The easiest way is **1-click UI**: tick **Auto-start** in the First-Run Permissions Dialog, toggle it from the System Tray **`Quyền & Hệ thống`** submenu, or use **Dashboard → `Cài đặt`** (or **Tab 2 `Ứng dụng` → `Khởi động`** / **Task Manager → Startup apps**). Only the daemon process (`ControlLocal.exe --daemon`) runs silently at ~8–14 MB RAM, **0 MiB dGPU VRAM**; `--ui` only opens when you need it.
 
-- **Option 1 — Helper script (recommended):**
+- **CLI alternative — Helper script:**
   ```powershell
   powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\set_autostart.ps1"
   ```
@@ -86,23 +97,53 @@ To have **Control Local** start silently in the background every time you sign i
   ```powershell
   powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\set_autostart.ps1" -Disable
   ```
-- **Option 2 — Manual PowerShell (`HKCU\...\Run`, no Admin required):**
+- **CLI alternative — Manual PowerShell (`HKCU\...\Run`, no Admin required):**
   ```powershell
   Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "ControlLocalDaemon" -Value "`"$PWD\build\ControlLocal.exe`" --daemon"
   ```
-- **Option 3 — Startup folder (`shell:startup`):**
+- **CLI alternative — Startup folder (`shell:startup`):**
   Press `Win + R` -> type `shell:startup` -> place a shortcut pointing to `build\ControlLocal.exe --daemon`.
 
-> **Tip:** You can also enable/disable `ControlLocalDaemon` anytime in **Tab 2 (`Ứng dụng` → `Khởi động`)** or **Task Manager → Startup apps**.
-
 ### Optional 1-Time Admin Setup (Standby Purge & Read-Only Admin Deep Scan)
-By default, Control Local runs completely in user mode. To enable **Standby Memory Purge**, optional allowlisted Windows service toggling, and **Read-Only Admin Deep Scan / NTFS MFT Search** without repeated UAC prompts:
+By default, Control Local runs completely in user mode. To enable **Standby Memory Purge**, optional allowlisted Windows service toggling, and **Read-Only Admin Deep Scan / NTFS MFT Search** without repeated UAC prompts, tick **1-time Admin Helper** in the First-Run Permissions Dialog, or toggle it anytime via the System Tray **`Quyền & Hệ thống`** submenu or Dashboard **`Cài đặt`** (1 UAC prompt).
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\install_elevated_task.ps1"
-```
+- **CLI alternatives:**
+  ```powershell
+  build\ControlLocal.exe --install-task
+  ```
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\install_elevated_task.ps1"
+  ```
 
 This registers the `ControlLocalElevated` Scheduled Task once (1 UAC prompt). Future invocations run silently with zero UAC popups and execute only strictly allowlisted operations.
+
+### Uninstalling Control Local (Gỡ cài đặt hoàn toàn)
+Control Local provides 3 clean ways to uninstall completely:
+
+1. **1-Click UI (recommended):** Open the System Tray menu **`Quyền & Hệ thống → Gỡ cài đặt hoàn toàn...`** or Dashboard **`Cài đặt → Gỡ cài đặt`**.
+2. **Built-in CLI uninstaller:**
+   ```powershell
+   build\ControlLocal.exe --uninstall
+   ```
+   Pass `--purge-data` to also delete local config overrides, runtime data, and logs:
+   ```powershell
+   build\ControlLocal.exe --uninstall --purge-data
+   ```
+3. **PowerShell script:**
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\uninstall.ps1"
+   ```
+   Pass `-PurgeData` to also remove local overrides, data, and logs:
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\uninstall.ps1" -PurgeData
+   ```
+
+**What is cleanly removed:**
+- Running `ControlLocal.exe` processes (`--daemon`, `--ui`).
+- `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` autostart entry (`ControlLocalDaemon`).
+- `ControlLocal.exe` entry in `HKCU\Software\Microsoft\DirectX\UserGpuPreferences`.
+- `ControlLocalElevated` Scheduled Task (if installed).
+- *(Optional, with `--purge-data` / `-PurgeData` or UI option)*: `config/*.local.json`, `data/`, and `logs/`.
 
 ---
 
@@ -120,7 +161,7 @@ All three surfaces use the exact same mode names and semantic colors so the acti
 | **`Manual`** | Gray | Pauses all automated interventions while keeping telemetry and manual controls active |
 
 ### System Tray & Mini Hardware Bar (`Ctrl+Alt+H`)
-- **System Tray Icon:** Quick access to all 5 unified modes (`Auto`, `Gaming`, `AI Work`, `Eco`, `Manual`) with a checkmark on the active mode, plus Open Dashboard, Toggle Mini Bar, and Exit.
+- **System Tray Icon:** Quick access to all 5 unified modes (`Auto`, `Gaming`, `AI Work`, `Eco`, `Manual`) with a checkmark on the active mode, the **`Quyền & Hệ thống`** submenu (re-open First-Run Permissions Dialog, toggle Auto-Start / 1-time Admin Helper, or **`Gỡ cài đặt hoàn toàn...`**), Open Dashboard, Toggle Mini Bar, and Exit.
 - **4-Edge Auto-Rotating Mini Hardware Bar (`Ctrl+Alt+H`):** Press **`Ctrl+Alt+H`** from anywhere to toggle the compact always-on-top telemetry strip (CPU `%` + `°C`, RAM colored dynamically from your calibrated `rules.local.json`, dGPU temp/util/VRAM, and active mode pill including `SHED` overlay when self-shedding).
   - **Auto-Rotate & Snap:** drag near **Top** or **Bottom** for the horizontal bar, or drag near **Left** or **Right** to automatically rotate into a slim vertical dock.
   - **Right-Click Context Menu:** pin directly to any edge (`Trên` / `Dưới` / `Trái (Dọc)` / `Phải (Dọc)`), hide the bar, or open the Dashboard.
@@ -154,7 +195,7 @@ Unified into 2 sub-tabs (no duplicate process tables):
 
 #### `Cài đặt & Nhật ký [N]` (Settings, Tiny-ML, Approvals & Audit)
 Two clean sub-tabs tucked at the bottom of the sidebar:
-- **`Cài đặt`:** 4 everyday controls (RAM thresholds with **`[Tự cân chỉnh theo cấu hình máy]`**, Thermal Warn & Auto-Stop AI, AI Auto-Idle / Battery, Mini Bar auto-hide), a compact 1-row Tiny-ML status strip with **`[Huấn luyện lại theo thói quen]`**, plus collapsed **`Nâng cao (Chuyên gia)`** (technical sliders/polling/hysteresis/Flex-RAM) and collapsed **`Hồ sơ ứng dụng đã học`** sections.
+- **`Cài đặt`:** 4 everyday controls (RAM thresholds with **`[Tự cân chỉnh theo cấu hình máy]`**, Thermal Warn & Auto-Stop AI, AI Auto-Idle / Battery, Mini Bar auto-hide), the compact **`Quyền chạy nền & Gỡ cài đặt`** card (toggle Auto-Start, 1-time Admin Helper, and **`Gỡ cài đặt`** confirmation modal with optional `purge_data`), a compact 1-row Tiny-ML status strip with **`[Huấn luyện lại theo thói quen]`**, plus collapsed **`Nâng cao (Chuyên gia)`** (technical sliders/polling/hysteresis/Flex-RAM) and collapsed **`Hồ sơ ứng dụng đã học`** sections.
 - **`Duyệt AI & Nhật ký`:** Full queue of **Tier-2 Pending Proposals** (reasoning, category, confidence, countdown, `[Duyệt]` / `[Từ chối]`) and the complete **Audit Log** (`logs/audit.jsonl`) with one-click **Rollback** for reversible actions.
 
 ---

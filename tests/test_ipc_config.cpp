@@ -1,3 +1,4 @@
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -77,6 +78,7 @@ int main() {
     c16.hud_dock_edge = "right";
     c16.hud_pos_x = 1234;
     c16.hud_pos_y = 240;
+    c16.onboarding_done = true;
     nlohmann::json rj = c16;
     auto c16_rt = rj.get<cl::RulesConfig>();
     CL_CHECK(c16_rt.auto_calibrated == true);
@@ -85,6 +87,7 @@ int main() {
     CL_CHECK(c16_rt.hud_dock_edge == "right");
     CL_CHECK(c16_rt.hud_pos_x == 1234);
     CL_CHECK(c16_rt.hud_pos_y == 240);
+    CL_CHECK(c16_rt.onboarding_done == true);
 
     // 2d. Round-trip new TelemetrySnapshot fields via JSON
     cl::TelemetrySnapshot ts;
@@ -114,18 +117,25 @@ int main() {
     CL_CHECK(rc_def.hud_dock_edge == "top");
     CL_CHECK(rc_def.hud_pos_x == -1);
     CL_CHECK(rc_def.hud_pos_y == -1);
+    CL_CHECK(rc_def.onboarding_done == false);
 
-    // 2e. Live WinTelemetry smoke test
+    // 2e. Live WinTelemetry smoke test (lazy iGPU off & on) + GPU prefs single-read + autostart helper
     cl::WinTelemetry wt;
     CL_CHECK(wt.init());
     cl::TelemetrySnapshot live_snap;
-    wt.poll_system(live_snap, 16.0);
+    wt.poll_system(live_snap, 16.0, false);
     CL_CHECK(live_snap.cpu_logical_cores > 0);
     CL_CHECK(!live_snap.cpu_name.empty());
     CL_CHECK(live_snap.cpu_mhz > 0.0);
     CL_CHECK(!live_snap.disks.empty());
+    CL_CHECK(live_snap.igpu_util_pct == 0.0);
+    wt.poll_system(live_snap, 16.0, true);
+    auto all_prefs = cl::win::load_all_user_gpu_prefs();
+    (void)all_prefs;
+    bool auto_state = cl::win::is_autostart_enabled();
+    (void)auto_state;
 
-    // 3. Live Named Pipe IPC round-trip on test pipe name
+    // 3. Live Named Pipe IPC round-trip + persistent keep-alive benchmark
     const wchar_t* test_pipe = L"\\\\.\\pipe\\ControlLocalIPC_UnitTest";
     cl::ipc::IpcServer server;
     CL_CHECK(server.start([](const std::string& cmd, const nlohmann::json& payload) {
@@ -133,11 +143,22 @@ int main() {
     }, test_pipe));
 
     cl::ipc::IpcClient client(test_pipe);
-    auto resp = client.send_request("ping", {{"val", 42}}, 2000);
-    CL_CHECK(resp["ok"] == true);
-    CL_CHECK(resp["data"]["echo_cmd"] == "ping");
-    CL_CHECK(resp["data"]["echo"]["val"] == 42);
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 20; ++i) {
+        auto resp = client.send_request("ping", {{"val", i}}, 2000);
+        CL_CHECK(resp["ok"] == true);
+        CL_CHECK(resp["data"]["echo_cmd"] == "ping");
+        CL_CHECK(resp["data"]["echo"]["val"] == i);
+    }
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    CL_CHECK(elapsed_ms < 500);
+    // Stop while keep-alive client is still open to verify non-blocking shutdown
+    auto stop_t0 = std::chrono::steady_clock::now();
     server.stop();
+    auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - stop_t0).count();
+    CL_CHECK(stop_ms < 500);
 
     // 4. Canonical path normalization
     CL_CHECK(cl::win::canonical_path("\"D:/Games//SampleGame/Game.EXE\" ") == "d:\\games\\samplegame\\game.exe");

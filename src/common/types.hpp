@@ -373,6 +373,7 @@ struct RulesConfig {
     int poll_interval_normal_ms = 1000;
     int poll_interval_shed_ms = 5000;
     bool hud_auto_hide_fullscreen = true;
+    bool onboarding_done = false;
     std::string hud_dock_edge = "top";
     int hud_pos_x = -1;
     int hud_pos_y = -1;
@@ -821,6 +822,7 @@ inline void to_json(nlohmann::json& j, const RulesConfig& r) {
         {"poll_interval_normal_ms", r.poll_interval_normal_ms},
         {"poll_interval_shed_ms", r.poll_interval_shed_ms},
         {"hud_auto_hide_fullscreen", r.hud_auto_hide_fullscreen},
+        {"onboarding_done", r.onboarding_done},
         {"hud_dock_edge", r.hud_dock_edge},
         {"hud_pos_x", r.hud_pos_x},
         {"hud_pos_y", r.hud_pos_y}
@@ -849,6 +851,7 @@ inline void from_json(const nlohmann::json& j, RulesConfig& r) {
     json_get_opt(j, "poll_interval_normal_ms", r.poll_interval_normal_ms);
     json_get_opt(j, "poll_interval_shed_ms", r.poll_interval_shed_ms);
     json_get_opt(j, "hud_auto_hide_fullscreen", r.hud_auto_hide_fullscreen);
+    json_get_opt(j, "onboarding_done", r.onboarding_done);
     json_get_opt(j, "hud_dock_edge", r.hud_dock_edge);
     json_get_opt(j, "hud_pos_x", r.hud_pos_x);
     json_get_opt(j, "hud_pos_y", r.hud_pos_y);
@@ -955,9 +958,7 @@ inline void from_json(const nlohmann::json& j, AiProfilesConfig& cfg) {
     json_get_opt(j, "extensions", cfg.extensions);
 }
 
-// ============================================================
 // Storage Manager, Fast File Search & Duplicate Finder Types
-// ============================================================
 
 struct StorageCandidate {
     std::string id;

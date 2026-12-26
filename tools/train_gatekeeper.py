@@ -419,9 +419,7 @@ def predict_model(model: Dict, X: Sequence[Sequence[float]]) -> Tuple[List[int],
     return preds, probs
 
 
-# ---------------------------------------------------------------------------
 # Pure-Python histogram GBDT backend (zero external dependencies)
-# ---------------------------------------------------------------------------
 
 def _build_pure_thresholds(X: List[List[float]], n_bins: int = 16) -> List[List[float]]:
     n_feat = len(X[0])
@@ -557,9 +555,7 @@ def train_gbdt_pure(
     }
 
 
-# ---------------------------------------------------------------------------
 # NumPy fast backend (used automatically when numpy is installed)
-# ---------------------------------------------------------------------------
 
 def train_gbdt_numpy(
     X_list: List[List[float]],

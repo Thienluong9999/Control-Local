@@ -36,6 +36,7 @@ private:
     void accept_loop();
     void handle_client(void* pipe_handle);
 
+    void* stop_event_ = nullptr;
     std::wstring pipe_name_;
     CommandHandler handler_;
     std::atomic<bool> running_{false};
@@ -49,6 +50,10 @@ private:
 class IpcClient {
 public:
     explicit IpcClient(std::wstring pipe_name = kPipeName);
+    ~IpcClient();
+
+    IpcClient(const IpcClient&) = delete;
+    IpcClient& operator=(const IpcClient&) = delete;
 
     // Returns {"ok": bool, "error": string, "data": json}
     nlohmann::json send_request(const std::string& cmd,
@@ -56,7 +61,12 @@ public:
                                 uint32_t timeout_ms = 2000);
 
 private:
+    bool connect_locked(uint32_t timeout_ms, std::string& out_error);
+    void disconnect_locked();
+
     std::wstring pipe_name_;
+    void* pipe_handle_ = nullptr;
+    std::mutex mtx_;
 };
 
 bool encode_frame(const nlohmann::json& j, std::vector<uint8_t>& out_buf);

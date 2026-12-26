@@ -237,31 +237,28 @@ WinTelemetry::WinTelemetry() {
 }
 
 WinTelemetry::~WinTelemetry() {
-    if (pdh_query_) {
-        PdhCloseQuery(static_cast<PDH_HQUERY>(pdh_query_));
-        pdh_query_ = nullptr;
-        pdh_gpu_counter_ = nullptr;
+    if (pdh_fast_query_) {
+        PdhCloseQuery(static_cast<PDH_HQUERY>(pdh_fast_query_));
+        pdh_fast_query_ = nullptr;
         pdh_cpu_perf_counter_ = nullptr;
         pdh_thermal_hp_counter_ = nullptr;
         pdh_thermal_counter_ = nullptr;
     }
+    if (pdh_igpu_query_) {
+        PdhCloseQuery(static_cast<PDH_HQUERY>(pdh_igpu_query_));
+        pdh_igpu_query_ = nullptr;
+        pdh_gpu_counter_ = nullptr;
+    }
 }
 
 bool WinTelemetry::init() {
-    igpu_luid_tokens_ = query_igpu_luid_tokens();
-
     PDH_HQUERY q = nullptr;
     if (PdhOpenQueryW(nullptr, 0, &q) == ERROR_SUCCESS && q) {
-        PDH_HCOUNTER c_gpu = nullptr;
         PDH_HCOUNTER c_cpu_perf = nullptr;
         PDH_HCOUNTER c_therm_hp = nullptr;
         PDH_HCOUNTER c_therm = nullptr;
         bool any_added = false;
 
-        if (PdhAddEnglishCounterW(q, L"\\GPU Engine(*)\\Utilization Percentage", 0, &c_gpu) == ERROR_SUCCESS) {
-            pdh_gpu_counter_ = c_gpu;
-            any_added = true;
-        }
         if (PdhAddEnglishCounterW(q, L"\\Processor Information(_Total)\\% Processor Performance", 0, &c_cpu_perf) == ERROR_SUCCESS) {
             pdh_cpu_perf_counter_ = c_cpu_perf;
             any_added = true;
@@ -277,12 +274,32 @@ bool WinTelemetry::init() {
 
         if (any_added) {
             PdhCollectQueryData(q);
-            pdh_query_ = q;
+            pdh_fast_query_ = q;
         } else {
             PdhCloseQuery(q);
         }
     }
     return true;
+}
+
+void WinTelemetry::ensure_igpu_query_initialized() {
+    if (pdh_igpu_init_attempted_) return;
+    pdh_igpu_init_attempted_ = true;
+
+    igpu_luid_tokens_ = query_igpu_luid_tokens();
+    if (igpu_luid_tokens_.empty()) return;
+
+    PDH_HQUERY q = nullptr;
+    if (PdhOpenQueryW(nullptr, 0, &q) == ERROR_SUCCESS && q) {
+        PDH_HCOUNTER c_gpu = nullptr;
+        if (PdhAddEnglishCounterW(q, L"\\GPU Engine(*)\\Utilization Percentage", 0, &c_gpu) == ERROR_SUCCESS) {
+            pdh_gpu_counter_ = c_gpu;
+            PdhCollectQueryData(q);
+            pdh_igpu_query_ = q;
+        } else {
+            PdhCloseQuery(q);
+        }
+    }
 }
 
 double WinTelemetry::sample_cpu_pct() {
@@ -504,21 +521,34 @@ void WinTelemetry::sample_power_and_disks(TelemetrySnapshot& snap) {
 
 void WinTelemetry::sample_os_settings(TelemetrySnapshot&) {}
 
-void WinTelemetry::poll_system(TelemetrySnapshot& snap, double ram_warn_gb) {
+void WinTelemetry::poll_system(TelemetrySnapshot& snap, double ram_warn_gb, bool include_igpu) {
     snap.timestamp_ms = win::now_epoch_ms();
     snap.cpu_name = cpu_name_;
     snap.cpu_physical_cores = num_physical_cpus_;
     snap.cpu_logical_cores = num_logical_cpus_;
 
-    bool pdh_ok = false;
-    if (pdh_query_) {
-        pdh_ok = (PdhCollectQueryData(static_cast<PDH_HQUERY>(pdh_query_)) == ERROR_SUCCESS);
+    bool fast_ok = false;
+    if (pdh_fast_query_) {
+        fast_ok = (PdhCollectQueryData(static_cast<PDH_HQUERY>(pdh_fast_query_)) == ERROR_SUCCESS);
     }
 
     snap.cpu_pct = sample_cpu_pct();
-    snap.cpu_mhz = sample_cpu_mhz(pdh_ok);
-    sample_cpu_temp(snap, pdh_ok);
-    snap.igpu_util_pct = sample_igpu_pct(pdh_ok);
+    snap.cpu_mhz = sample_cpu_mhz(fast_ok);
+    sample_cpu_temp(snap, fast_ok);
+
+    if (include_igpu) {
+        ensure_igpu_query_initialized();
+        if (pdh_igpu_query_ && (last_igpu_poll_ms_ == 0 || (snap.timestamp_ms - last_igpu_poll_ms_) >= 2000)) {
+            last_igpu_poll_ms_ = snap.timestamp_ms;
+            if (PdhCollectQueryData(static_cast<PDH_HQUERY>(pdh_igpu_query_)) == ERROR_SUCCESS) {
+                cached_igpu_util_pct_ = sample_igpu_pct(true);
+            }
+        }
+        snap.igpu_util_pct = cached_igpu_util_pct_;
+    } else {
+        snap.igpu_util_pct = 0.0;
+    }
+
     sample_memory(snap, ram_warn_gb);
     sample_foreground(snap);
     sample_power_and_disks(snap);

@@ -27,11 +27,21 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
 
+    bool mode_install_task = false;
+    bool mode_uninstall = false;
     bool mode_elevated = false;
     bool mode_ui = false;
     if (argv) {
         for (int i = 1; i < argc; ++i) {
             std::string arg = cl::win::to_lower_ascii(cl::win::wide_to_utf8(argv[i]));
+            if (arg == "--install-task") {
+                mode_install_task = true;
+                break;
+            }
+            if (arg == "--uninstall") {
+                mode_uninstall = true;
+                break;
+            }
             if (arg == "--elevated" || arg == "--from-task" || arg == "--purge-standby" ||
                 arg == "--service-control" || arg == "--storage-deep-scan") {
                 mode_elevated = true;
@@ -44,6 +54,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
         LocalFree(argv);
     }
 
+    if (mode_install_task) {
+        return cl::run_install_task_main(hInstance, hPrevInstance, lpCmdLine, nCmdShow);
+    }
+    if (mode_uninstall) {
+        return cl::run_uninstall_main(hInstance, hPrevInstance, lpCmdLine, nCmdShow);
+    }
     if (mode_elevated) {
         return cl::run_elevated_main(hInstance, hPrevInstance, lpCmdLine, nCmdShow);
     }

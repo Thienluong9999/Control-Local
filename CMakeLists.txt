@@ -54,6 +54,7 @@ target_link_libraries(cl_core PUBLIC cl_common advapi32 bcrypt dxgi ole32 pdh po
 file(GLOB UI_PANEL_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/panels/*.cpp")
 add_executable(ControlLocal WIN32
     src/main_app.cpp
+    src/common/setup_uninstall.cpp
     src/daemon/tray_and_hud.cpp
     src/daemon/main_daemon.cpp
     src/elevated/main_elevated.cpp

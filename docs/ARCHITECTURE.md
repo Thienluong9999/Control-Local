@@ -6,30 +6,30 @@ This document describes the runtime architecture, privilege boundaries, IPC cont
 
 ## 1. Single-EXE Multi-Call Architecture & 3-Process Privilege Boundaries
 
-Control Local ships as **one standalone native C++20 binary (`ControlLocal.exe`)** that dispatches in `src/main_app.cpp` into three isolated runtime process roles (with `/DELAYLOAD` on `d3d11.dll`, `d3dcompiler_47.dll`, `dwmapi.dll`, and `comdlg32.dll` so background and elevated processes never load graphics DLLs):
+Control Local ships as **one standalone native C++20 binary (`ControlLocal.exe`)** that dispatches in `src/main_app.cpp` into isolated runtime process roles (with `/DELAYLOAD` on `d3d11.dll`, `d3dcompiler_47.dll`, `dwmapi.dll`, and `comdlg32.dll` so background and elevated processes never load graphics DLLs):
 
 ```mermaid
 flowchart TB
-    subgraph USER_UI["ControlLocal.exe --ui (User-Mode, On-Demand, Integrated GPU)"]
-        DASH["DX11 + Dear ImGui Dashboard\n4 Main Tabs + Settings/Logs (exits on close -> 0 MB RAM)"]
+    subgraph USER_UI["ControlLocal.exe --ui (User-Mode, On-Demand, Flip-Model DX11 on iGPU)"]
+        DASH["Flip-Model DX11 + Dear ImGui Dashboard\n60 FPS VSync adaptive + MsgWaitForMultipleObjects idle\nZero-copy shared_ptr<const UiSnapshotData> (exits -> 0 MB RAM)"]
     end
 
-    subgraph USER_DAEMON["ControlLocal.exe --daemon (User-Mode, Persistent, ~6-10 MB RAM, 0 MiB VRAM)"]
-        IPC["Named Pipe IPC Server\n\\\\.\\pipe\\ControlLocalIPC"]
-        TEL["Telemetry (Win32 + PDH + DXGI + NVML)"]
+    subgraph USER_DAEMON["ControlLocal.exe --daemon (User-Mode, Persistent, ~8-14 MB RAM, <0.5% CPU, 0 MiB VRAM)"]
+        IPC["Persistent Keep-Alive Overlapped Named Pipe IPC\n\\\\.\\pipe\\ControlLocalIPC"]
+        TEL["Telemetry (Win32 + Lazy PDH iGPU + DXGI + NVML)"]
         ML["Tiny-ML Gatekeeper\n16-Feature GBDT (zero Python)"]
         SAFE["SafetyGuard\n3-Tier + Immutable Deny-Lists + Audit/Rollback"]
         REG["ControllerRegistry\n8 IHwController Implementations"]
         SCAN["StorageScanner\nParallel FindFirstFileExW + 3-Stage CNG SHA-256"]
         AI["AiBridge (Manual / Wake Only)\nGBNF Grammar + Kill-on-Close Job Object"]
-        HUD["System Tray + Mini Hardware Bar (Ctrl+Alt+H)"]
+        HUD["System Tray + Mini Hardware Bar (Ctrl+Alt+H)\nCached HFONTs + dirty-checked redraw"]
     end
 
     subgraph ELEV["ControlLocal.exe --elevated --from-task (Scheduled Task, On-Demand, Zero Persistent RAM)"]
         ALLOW["Strictly Allowlisted Commands:\n1. purge-standby\n2. service start|stop (allowlisted only)\n3. storage-deep-scan (READ-ONLY NTFS MFT / FindFirstFileExW)"]
     end
 
-    DASH <-->|"4-byte LE framed JSON"| IPC
+    DASH <-->|"4-byte LE framed JSON (keep-alive)"| IPC
     IPC --> SAFE
     IPC --> SCAN
     IPC --> AI
@@ -42,29 +42,35 @@ flowchart TB
     ALLOW -.->|"elevated_res.json / elevated_scan_out.json"| REG
 ```
 
-### Privilege & DPI Guarantees
+### Multi-Call Modes, Privilege & DPI Guarantees
 | Runtime Role (`ControlLocal.exe`) | Privilege | Lifetime | Storage Access |
 |---|---|---|---|
 | Default / `--daemon` | Standard User | Persistent (background) | User-mode read + `origin == "user"` only delete via `SafetyGuard` |
 | `--ui` | Standard User | On-demand (closes cleanly) | None directly (IPC client only) |
 | `--elevated --from-task` | Highest (1-time Scheduled Task) | Runs 1 command & exits | **Strictly READ-ONLY** (`GENERIC_READ` + `FSCTL_ENUM_USN_DATA`, zero user-file deletion APIs; only consumes its own `data/elevated_req.json` nonce file) |
+| `--install-task` | Elevates via UAC once | Registers `ControlLocalElevated` & exits | None (Task Scheduler registration only) |
+| `--uninstall` (`--confirmed`, `--purge-data`) | Standard User (elevates only if removing task) | Removes processes, `HKCU\Run` + `StartupApproved\Run`, GPU pref, optional task & data, then exits | Removes `config/*.local.json`, `data/`, `logs/` only when `--purge-data` is passed |
 
-`src/main_app.cpp` enables **Per-Monitor DPI Awareness v2** (`SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)`, dynamically resolved from `user32.dll`) so both the Mini Hardware Bar and the Dashboard scale sharply across mixed-DPI displays.
+`src/main_app.cpp` enables **Per-Monitor DPI Awareness v2** (`SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)`, dynamically resolved from `user32.dll`) so both the Mini Hardware Bar and the Dashboard scale sharply across mixed-DPI displays. First-run setup and uninstall helpers live in `src/common/setup_uninstall.cpp`.
 
 ### User-Mode Telemetry & Cross-PC Edge Cases (`src/daemon/`)
 - **CPU Metadata & Boost Clock:** Reads `ProcessorNameString` and base `~MHz` once at startup from `HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0`, plus physical/logical core counts via `GetLogicalProcessorInformationEx` / `GetSystemInfo`. Computes real-time boost clock (`base_cpu_mhz * (% Processor Performance / 100)`) via PDH `\Processor Information(_Total)\% Processor Performance` (fallback to `CallNtPowerInformation`).
-- **User-Mode CPU Temperature:** Queries PDH `\Thermal Zone Information(*)\High Precision Temperature` (fallback to `\Temperature`) inside the existing shared PDH query (~0.05 ms/s, zero Ring-0 driver). Filters readings to `15.0..115.0°C` and sets `cpu_temp_available = false` (`N/A`) on desktop motherboards that omit ACPI thermal zones.
-- **Intel & AMD iGPU Telemetry:** `query_igpu_luid_tokens()` collects DXGI hardware adapter LUIDs where `VendorId != 0x10DE` (skipping software adapters), covering both Intel and AMD Radeon integrated GPUs.
+- **User-Mode CPU Temperature:** Queries PDH `\Thermal Zone Information(*)\High Precision Temperature` (fallback to `\Temperature`) inside the lightweight always-on PDH query (`pdh_fast_query_`, ~0.05 ms/s, zero Ring-0 driver). Filters readings to `15.0..115.0°C` and sets `cpu_temp_available = false` (`N/A`) on desktop motherboards that omit ACPI thermal zones.
+- **Intel & AMD iGPU Telemetry (Lazy On-Demand):** `query_igpu_luid_tokens()` collects DXGI hardware adapter LUIDs where `VendorId != 0x10DE` (skipping software adapters), covering both Intel and AMD Radeon integrated GPUs. The `\GPU Engine(*)\Utilization Percentage` counter lives in a separate lazily initialized `pdh_igpu_query_` and is only collected when `include_igpu == true` (i.e., while the Dashboard is open), eliminating ~2 s startup overhead and idle CPU waste when the Dashboard is closed.
+- **Single-Read GPU Preferences & Zero-Spawn Task Checks:** `win::load_all_user_gpu_prefs()` opens `HKCU\Software\Microsoft\DirectX\UserGpuPreferences` once per telemetry scan cycle (replacing per-process Registry opens). `is_elevated_task_installed()` checks `%WINDIR%\System32\Tasks\ControlLocalElevated` via `GetFileAttributesW` (~0.01 ms, zero `schtasks.exe` spawning).
 - **Dynamic Fixed Drives & Desktop AC Detection:** Discovers fixed drives dynamically via `GetLogicalDriveStringsW` + `GetDriveTypeW == DRIVE_FIXED` (capped at 8). Detects battery-less desktops via `BatteryFlag & 128` (`has_battery = false`).
 - **GPU Name Caching:** `nvmlDeviceGetName` is resolved once during NVML initialization and cached for `snap.gpu_name`.
 - **Sleep / Hibernate Wake Clamp:** `main_daemon.cpp` clamps per-tick `elapsed_mins <= 0.25` in `telemetry_loop()` so waking from sleep never inflates `AppProfiler` active time.
-- **Mini Bar Persistence & Fullscreen Auto-Hide:** `RulesConfig` persists `hud_dock_edge` (`"top"|"bottom"|"left"|"right"`), `hud_pos_x`, and `hud_pos_y` in gitignored `config/rules.local.json`. `TrayAndHud` handles 4-edge auto-rotation (horizontal ↔ vertical), `WM_DISPLAYCHANGE` / `WM_DPICHANGED` re-clamping, and auto-hide for both Exclusive and Borderless Fullscreen (`is_exclusive_fullscreen || is_fullscreen`).
+- **Event-Driven Flip-Model DX11 UI (`src/ui/`):** `create_device_d3d()` selects the iGPU adapter (`VendorId != 0x10DE`) and prefers `DXGI_SWAP_EFFECT_FLIP_DISCARD` (`IDXGIFactory2::CreateSwapChainForHwnd`, with fallback to `DXGI_SWAP_EFFECT_DISCARD`) with **VSync (`Present(1, 0)`)** for tear-free 60 FPS interaction. When idle (`> 1.5 s` without input or active tasks), the render loop sleeps on `MsgWaitForMultipleObjects(..., QS_ALLINPUT)` (`< 0.5%` CPU) and wakes in `< 1 ms` on input or `WM_APP` snapshot notification. `UiState` publishes immutable `std::shared_ptr<const UiSnapshotData>` for **zero-copy** reads on the render thread, and `wait_first_snapshot()` delays `ShowWindow()` until live data and the optimized Vietnamese font atlas are ready (no blank flash or `[OFFLINE]` blink).
+- **Mini Bar Persistence & Fullscreen Auto-Hide:** `RulesConfig` persists `hud_dock_edge` (`"top"|"bottom"|"left"|"right"`), `hud_pos_x`, and `hud_pos_y` in gitignored `config/rules.local.json`. `TrayAndHud` caches DPI-scoped `HFONT` objects, dirty-checks telemetry before `InvalidateRect`, handles 4-edge auto-rotation (horizontal ↔ vertical), `WM_DISPLAYCHANGE` / `WM_DPICHANGED` re-clamping, and auto-hide for both Exclusive and Borderless Fullscreen (`is_exclusive_fullscreen || is_fullscreen`).
+- **Targeted Memory Trimming (No Thrashing):** Periodic `EmptyWorkingSet()` loops every 20 s in the daemon and immediate post-Frame-1 UI trimming are intentionally forbidden. Working-set trimming runs only at meaningful idle transitions (once after daemon startup stabilizes, on Mini Bar hide, on entering `SELF_SHED`, after storage scan completion/cancel, and on UI minimize or prolonged unfocus).
 
 ---
 
 ## 2. Named Pipe IPC Protocol
 
 - **Pipe Name:** `\\.\pipe\ControlLocalIPC`
+- **Transport:** **Persistent Keep-Alive Overlapped Named Pipe** — `IpcServer` serves multiple sequential requests on a single connection while honoring `stop_event_` for clean shutdown; `IpcClient` reuses its open `HANDLE` across calls (automatically reconnecting once on disconnect), keeping round-trip latency low with minimal thread/handle churn.
 - **Framing:** `[uint32_t length_le][UTF-8 JSON payload]`
 - **Frame Bounds:** `1 <= length_le <= 524,288` bytes (512 KB hard cap)
 - **Request Shape:** `{"cmd": "<name>", "payload": { ... }}`
@@ -93,6 +99,10 @@ flowchart TB
 | `storage_scan_status` | Polls scan/search progress, bounded candidates (`<= 200`), and duplicate groups (`<= 50`) |
 | `storage_scan_cancel` | Immediately cancels an active scan and trims daemon working set |
 | `storage_ai_analyze` | **Manual only:** sends top `<= 20` ambiguous storage candidates to the configured tool-calling GGUF model |
+| `set_autostart` | Enables or disables the `HKCU\...\Run` `ControlLocalDaemon` auto-start entry |
+| `install_elevated_task` | Triggers the 1-time UAC registration for the `ControlLocalElevated` Scheduled Task (`ControlLocal.exe --install-task`) |
+| `open_permissions_dialog` | Re-opens the First-Run Setup & Permissions Dialog |
+| `uninstall_app` | Launches `ControlLocal.exe --uninstall` (optional `purge_data`) to cleanly remove processes, autostart, GPU pref, and optional task/data |
 
 ---
 

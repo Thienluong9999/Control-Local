@@ -24,6 +24,7 @@ namespace {
 
 constexpr UINT kMsgTrayIcon = WM_APP + 1;
 constexpr UINT kMsgUpdateUi = WM_APP + 2;
+constexpr UINT kMsgShowPermsDialog = WM_APP + 3;
 constexpr int kHotkeyToggleHud = 1001;
 constexpr UINT_PTR kTimerTrimFlash = 3001;
 
@@ -37,6 +38,10 @@ constexpr UINT kMenuModeManual = 2014;
 constexpr UINT kMenuTrimRam = 2020;
 constexpr UINT kMenuStopAi = 2021;
 constexpr UINT kMenuToggleBg = 2023;
+constexpr UINT kMenuToggleAutostart = 2030;
+constexpr UINT kMenuInstallElevated = 2031;
+constexpr UINT kMenuOpenPermsDlg = 2032;
+constexpr UINT kMenuUninstall = 2033;
 constexpr UINT kMenuQuit = 2099;
 
 constexpr UINT kHudMenuTop = 2101;
@@ -267,6 +272,14 @@ const char* dock_edge_to_string(HudDockEdge edge) {
 }
 
 TrayAndHud::~TrayAndHud() {
+    if (perms_hwnd_) {
+        HWND pw = static_cast<HWND>(perms_hwnd_);
+        perms_handled_ = true;
+        DestroyWindow(pw);
+        perms_hwnd_ = nullptr;
+    }
+    destroy_perms_fonts();
+    destroy_hud_fonts();
     if (tray_hwnd_) {
         HWND hw = static_cast<HWND>(tray_hwnd_);
         UnregisterHotKey(hw, kHotkeyToggleHud);
@@ -287,6 +300,72 @@ TrayAndHud::~TrayAndHud() {
         current_icon_ = nullptr;
     }
     g_instance = nullptr;
+}
+
+void TrayAndHud::destroy_hud_fonts() {
+    if (hud_font_) {
+        DeleteObject(static_cast<HFONT>(hud_font_));
+        hud_font_ = nullptr;
+    }
+    if (hud_small_font_) {
+        DeleteObject(static_cast<HFONT>(hud_small_font_));
+        hud_small_font_ = nullptr;
+    }
+    hud_font_dpi_ = 0;
+}
+
+void TrayAndHud::ensure_hud_fonts() {
+    UINT dpi = query_window_dpi(static_cast<HWND>(hud_hwnd_));
+    if (hud_font_ && hud_small_font_ && hud_font_dpi_ == dpi) {
+        return;
+    }
+    destroy_hud_fonts();
+    hud_font_ = CreateFontW(MulDiv(13, static_cast<int>(dpi), 96), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    hud_small_font_ = CreateFontW(MulDiv(11, static_cast<int>(dpi), 96), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                  CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    hud_font_dpi_ = dpi;
+}
+
+void TrayAndHud::destroy_perms_fonts() {
+    if (perms_font_title_) {
+        DeleteObject(static_cast<HFONT>(perms_font_title_));
+        perms_font_title_ = nullptr;
+    }
+    if (perms_font_body_) {
+        DeleteObject(static_cast<HFONT>(perms_font_body_));
+        perms_font_body_ = nullptr;
+    }
+}
+
+TrayAndHud::HudPaintKey TrayAndHud::compute_hud_paint_key(const HudState& s) const {
+    HudPaintKey k;
+    k.mode = s.mode;
+    k.self_shed = s.self_shed;
+    k.pending_count = s.pending_count;
+    k.bg_paused = s.bg_paused;
+    k.nvml_available = s.telemetry.nvml_available;
+    k.cpu_temp_available = s.telemetry.cpu_temp_available;
+    k.ram_is_flex_dual = s.ram_is_flex_dual && (s.ram_dual_channel_limit_gb > 1.0);
+    k.ram_dual_ch = k.ram_is_flex_dual && (s.telemetry.ram_used_gb < s.ram_dual_channel_limit_gb);
+    if (s.telemetry.ram_used_gb < s.ram_warn_gb) k.ram_color_bucket = 0;
+    else if (s.telemetry.ram_used_gb < s.ram_critical_gb) k.ram_color_bucket = 1;
+    else k.ram_color_bucket = 2;
+    k.gpu_hot = (s.telemetry.rtx_temp_c >= s.thermal_warn_c);
+    k.cpu_pct = static_cast<int>(std::llround(s.telemetry.cpu_pct));
+    k.cpu_temp_c = static_cast<int>(std::llround(s.telemetry.cpu_temp_c));
+    k.ram_used_tenths = static_cast<int>(std::llround(s.telemetry.ram_used_gb * 10.0));
+    k.ram_total_tenths = static_cast<int>(std::llround(s.telemetry.ram_total_gb * 10.0));
+    k.ram_pct = static_cast<int>(std::llround(compute_ram_pct(s.telemetry)));
+    k.rtx_temp_c = static_cast<int>(std::llround(s.telemetry.rtx_temp_c));
+    k.rtx_vram_used_mb = static_cast<int>(std::llround(s.telemetry.rtx_vram_used_mb / 102.4));
+    k.rtx_vram_total_mb = static_cast<int>(std::llround(s.telemetry.rtx_vram_total_mb / 102.4));
+    k.rtx_power_w = static_cast<int>(std::llround(s.telemetry.rtx_power_w));
+    k.trim_flashing = (win::now_epoch_ms() < trim_flash_until_ms_);
+    k.edge = dock_edge_;
+    return k;
 }
 
 int TrayAndHud::scale_px(int px) const {
@@ -409,9 +488,24 @@ void TrayAndHud::show_notification(const std::string& title, const std::string& 
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
+void TrayAndHud::schedule_first_run_dialog() {
+    if (tray_hwnd_) {
+        PostMessageW(static_cast<HWND>(tray_hwnd_), kMsgShowPermsDialog, 1, 0);
+    }
+}
+
+void TrayAndHud::open_permissions_dialog() {
+    if (tray_hwnd_) {
+        PostMessageW(static_cast<HWND>(tray_hwnd_), kMsgShowPermsDialog, 0, 0);
+    }
+}
+
 int TrayAndHud::run_message_loop() {
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (perms_hwnd_ && IsDialogMessageW(static_cast<HWND>(perms_hwnd_), &msg)) {
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -502,6 +596,23 @@ void TrayAndHud::show_tray_menu() {
     AppendMenuW(menu, MF_STRING, kMenuTrimRam, L"D\u1ECDn RAM ngay");
     AppendMenuW(menu, MF_STRING, kMenuStopAi, L"T\u1EAFt nhanh Local AI");
     AppendMenuW(menu, MF_STRING, kMenuToggleBg, s.bg_paused ? L"Kh\u00F4i ph\u1EE5c App ch\u1EA1y n\u1EC1n" : L"T\u1EA1m d\u1EEBng App ch\u1EA1y n\u1EC1n");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
+    HMENU sys_menu = CreatePopupMenu();
+    if (sys_menu) {
+        AppendMenuW(sys_menu, MF_STRING | (s.autostart_enabled ? MF_CHECKED : 0), kMenuToggleAutostart,
+                    L"T\u1EF1 ch\u1EA1y n\u1EC1n c\u00F9ng Windows");
+        AppendMenuW(sys_menu, MF_STRING | (s.elevated_installed ? MF_CHECKED : 0), kMenuInstallElevated,
+                    L"C\u1EA5p quy\u1EC1n Admin (Qu\u00E9t s\u00E2u & Standby)");
+        AppendMenuW(sys_menu, MF_STRING, kMenuOpenPermsDlg,
+                    L"M\u1EDF h\u1ED9p tho\u1EA1i C\u1EA5p quy\u1EC1n...");
+        AppendMenuW(sys_menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(sys_menu, MF_STRING, kMenuUninstall,
+                    L"G\u1EE1 c\u00E0i \u0111\u1EB7t ho\u00E0n to\u00E0n...");
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sys_menu),
+                    L"Quy\u1EC1n & H\u1EC7 th\u1ED1ng");
+    }
+
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kMenuQuit, L"Tho\u00E1t");
 
@@ -845,13 +956,10 @@ void TrayAndHud::paint_hud() {
     SelectObject(mem, old_pen);
     DeleteObject(border);
 
-    HFONT font = CreateFontW(scale_px(13), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    HFONT small_font = CreateFontW(scale_px(11), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    HFONT old_font = static_cast<HFONT>(SelectObject(mem, font));
+    ensure_hud_fonts();
+    HFONT font = static_cast<HFONT>(hud_font_);
+    HFONT small_font = static_cast<HFONT>(hud_small_font_);
+    HFONT old_font = font ? static_cast<HFONT>(SelectObject(mem, font)) : nullptr;
     SetBkMode(mem, TRANSPARENT);
 
     if (is_vertical_edge(dock_edge_)) {
@@ -860,9 +968,10 @@ void TrayAndHud::paint_hud() {
         paint_hud_horizontal(mem, client.right, client.bottom, s, font);
     }
 
-    SelectObject(mem, old_font);
-    DeleteObject(font);
-    DeleteObject(small_font);
+    last_hud_paint_key_ = compute_hud_paint_key(s);
+    has_hud_paint_key_ = true;
+
+    if (old_font) SelectObject(mem, old_font);
     BitBlt(hdc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY);
     SelectObject(mem, old_bmp);
     DeleteObject(bmp);
@@ -1045,6 +1154,222 @@ void TrayAndHud::snap_hud_to_edge() {
     apply_dock_geometry(best, pref_x, pref_y, true);
 }
 
+void TrayAndHud::handle_perms_dialog_result(bool apply_changes) {
+    if (perms_handled_) return;
+    perms_handled_ = true;
+
+    bool enable_auto = false;
+    bool enable_admin = false;
+    bool first_run = perms_first_run_;
+
+    if (apply_changes) {
+        if (perms_chk_autostart_) {
+            enable_auto = (SendMessageW(static_cast<HWND>(perms_chk_autostart_), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        }
+        if (perms_chk_admin_) {
+            enable_admin = (SendMessageW(static_cast<HWND>(perms_chk_admin_), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        }
+    }
+
+    HWND pw = static_cast<HWND>(perms_hwnd_);
+    perms_hwnd_ = nullptr;
+    perms_chk_autostart_ = nullptr;
+    perms_chk_admin_ = nullptr;
+    if (pw) {
+        DestroyWindow(pw);
+    }
+    destroy_perms_fonts();
+
+    if ((apply_changes || first_run) && cb_.on_permissions_applied) {
+        cb_.on_permissions_applied(apply_changes, enable_auto, enable_admin, true);
+    }
+}
+
+void TrayAndHud::show_permissions_dialog_ui(bool first_run) {
+    if (perms_hwnd_ && IsWindow(static_cast<HWND>(perms_hwnd_))) {
+        HWND existing = static_cast<HWND>(perms_hwnd_);
+        ShowWindow(existing, SW_RESTORE);
+        SetForegroundWindow(existing);
+        return;
+    }
+
+    HINSTANCE hi = static_cast<HINSTANCE>(hinstance_ ? hinstance_ : GetModuleHandleW(nullptr));
+    static bool class_registered = false;
+    constexpr wchar_t kPermsClass[] = L"ControlLocalPermsDlg";
+    if (!class_registered) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = reinterpret_cast<WNDPROC>(&TrayAndHud::perms_wnd_proc);
+        wc.hInstance = hi;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
+        wc.lpszClassName = kPermsClass;
+        RegisterClassW(&wc);
+        class_registered = true;
+    }
+
+    HudState s;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        s = state_;
+    }
+
+    UINT dpi = query_window_dpi(static_cast<HWND>(hud_hwnd_ ? hud_hwnd_ : nullptr));
+    auto sx = [dpi](int v) { return MulDiv(v, static_cast<int>(dpi), 96); };
+
+    const int client_w = sx(460);
+    const int client_h = sx(260);
+    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    const DWORD ex_style = WS_EX_DLGMODALFRAME;
+    RECT wr{0, 0, client_w, client_h};
+    AdjustWindowRectEx(&wr, style, FALSE, ex_style);
+    int win_w = wr.right - wr.left;
+    int win_h = wr.bottom - wr.top;
+
+    POINT origin{0, 0};
+    HMONITOR mon = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    int pos_x = CW_USEDEFAULT;
+    int pos_y = CW_USEDEFAULT;
+    if (GetMonitorInfoW(mon, &mi)) {
+        pos_x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - win_w) / 2;
+        pos_y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - win_h) / 2;
+    }
+
+    perms_first_run_ = first_run;
+    perms_handled_ = false;
+    HWND dlg = CreateWindowExW(
+        ex_style, kPermsClass,
+        L"Thi\u1EBFt l\u1EADp quy\u1EC1n ch\u1EA1y n\u1EC1n \u2014 Control Local",
+        style, pos_x, pos_y, win_w, win_h,
+        nullptr, nullptr, hi, nullptr);
+    if (!dlg) return;
+    perms_hwnd_ = dlg;
+
+    destroy_perms_fonts();
+    HFONT title_font = CreateFontW(sx(18), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    HFONT body_font = CreateFontW(sx(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                  CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    perms_font_title_ = title_font;
+    perms_font_body_ = body_font;
+
+    int pad = sx(20);
+    int content_w = client_w - pad * 2;
+
+    HWND lbl_title = CreateWindowExW(
+        0, L"STATIC",
+        L"Thi\u1EBFt l\u1EADp quy\u1EC1n ch\u1EA1y n\u1EC1n \u2014 Control Local",
+        WS_CHILD | WS_VISIBLE | SS_LEFT,
+        pad, sx(16), content_w, sx(28),
+        dlg, nullptr, hi, nullptr);
+    if (title_font) SendMessageW(lbl_title, WM_SETFONT, reinterpret_cast<WPARAM>(title_font), TRUE);
+
+    HWND lbl_sub = CreateWindowExW(
+        0, L"STATIC",
+        L"Ch\u1ECDn quy\u1EC1n b\u1EA1n mu\u1ED1n c\u1EA5p (kh\u00F4ng c\u1EA7n g\u00F5 l\u1EC7nh; \u0111\u1ED5i l\u1EA1i b\u1EA5t c\u1EE9 l\u00FAc n\u00E0o trong C\u00E0i \u0111\u1EB7t ho\u1EB7c khay h\u1EC7 th\u1ED1ng):",
+        WS_CHILD | WS_VISIBLE | SS_LEFT,
+        pad, sx(48), content_w, sx(40),
+        dlg, nullptr, hi, nullptr);
+    if (body_font) SendMessageW(lbl_sub, WM_SETFONT, reinterpret_cast<WPARAM>(body_font), TRUE);
+
+    HWND chk_auto = CreateWindowExW(
+        0, L"BUTTON",
+        L"T\u1EF1 kh\u1EDFi \u0111\u1ED9ng & ch\u1EA1y n\u1EC1n c\u00F9ng Windows (~8 MB RAM, 0 MB VRAM)",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE,
+        pad, sx(98), content_w, sx(36),
+        dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(101)), hi, nullptr);
+    if (body_font) SendMessageW(chk_auto, WM_SETFONT, reinterpret_cast<WPARAM>(body_font), TRUE);
+    bool init_auto = first_run ? true : s.autostart_enabled;
+    SendMessageW(chk_auto, BM_SETCHECK, init_auto ? BST_CHECKED : BST_UNCHECKED, 0);
+    perms_chk_autostart_ = chk_auto;
+
+    const wchar_t* admin_label = s.elevated_installed
+        ? L"\u0110\u00E3 c\u1EA5p quy\u1EC1n Admin 1 l\u1EA7n (ControlLocalElevated \u0111\u00E3 s\u1EB5n s\u00E0ng)"
+        : L"C\u1EA5p quy\u1EC1n Admin 1 l\u1EA7n cho Qu\u00E9t s\u00E2u MFT & X\u1EA3 Standby (ch\u1EC9 \u0111\u1ECDc, UAC 1 l\u1EA7n)";
+    HWND chk_admin = CreateWindowExW(
+        0, L"BUTTON",
+        admin_label,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE,
+        pad, sx(140), content_w, sx(42),
+        dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(102)), hi, nullptr);
+    if (body_font) SendMessageW(chk_admin, WM_SETFONT, reinterpret_cast<WPARAM>(body_font), TRUE);
+    SendMessageW(chk_admin, BM_SETCHECK, s.elevated_installed ? BST_CHECKED : BST_UNCHECKED, 0);
+    if (s.elevated_installed) {
+        EnableWindow(chk_admin, FALSE);
+    }
+    perms_chk_admin_ = chk_admin;
+
+    int btn_h = sx(32);
+    int btn_y = client_h - pad - btn_h;
+    int btn_cancel_w = sx(104);
+    int btn_ok_w = sx(154);
+
+    HWND btn_cancel = CreateWindowExW(
+        0, L"BUTTON",
+        first_run ? L"\u0110\u1EC3 sau" : L"\u0110\u00F3ng",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+        client_w - pad - btn_cancel_w, btn_y, btn_cancel_w, btn_h,
+        dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), hi, nullptr);
+    if (body_font) SendMessageW(btn_cancel, WM_SETFONT, reinterpret_cast<WPARAM>(body_font), TRUE);
+
+    HWND btn_ok = CreateWindowExW(
+        0, L"BUTTON",
+        first_run ? L"\u00C1p d\u1EE5ng & B\u1EAFt \u0111\u1EA7u" : L"\u00C1p d\u1EE5ng",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+        client_w - pad - btn_cancel_w - sx(10) - btn_ok_w, btn_y, btn_ok_w, btn_h,
+        dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), hi, nullptr);
+    if (body_font) SendMessageW(btn_ok, WM_SETFONT, reinterpret_cast<WPARAM>(body_font), TRUE);
+
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    SetForegroundWindow(dlg);
+    SetFocus(btn_ok);
+}
+
+long long __stdcall TrayAndHud::perms_wnd_proc(void* hwnd_p, unsigned int msg, unsigned long long wp, long long lp) {
+    HWND hwnd = static_cast<HWND>(hwnd_p);
+    auto* self = g_instance;
+    if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
+
+    switch (msg) {
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORBTN: {
+            HDC hdc = reinterpret_cast<HDC>(wp);
+            SetBkColor(hdc, GetSysColor(COLOR_BTNFACE));
+            SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
+            return reinterpret_cast<long long>(GetSysColorBrush(COLOR_BTNFACE));
+        }
+        case WM_COMMAND: {
+            UINT id = LOWORD(wp);
+            if (id == IDOK) {
+                self->handle_perms_dialog_result(true);
+                return 0;
+            }
+            if (id == IDCANCEL) {
+                self->handle_perms_dialog_result(false);
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            self->handle_perms_dialog_result(false);
+            return 0;
+        case WM_DESTROY:
+            if (self->perms_hwnd_ == hwnd_p) {
+                self->perms_hwnd_ = nullptr;
+                self->perms_chk_autostart_ = nullptr;
+                self->perms_chk_admin_ = nullptr;
+            }
+            self->destroy_perms_fonts();
+            return 0;
+        default: break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
 long long __stdcall TrayAndHud::tray_wnd_proc(void* hwnd_p, unsigned int msg, unsigned long long wp, long long lp) {
     HWND hwnd = static_cast<HWND>(hwnd_p);
     auto* self = g_instance;
@@ -1057,11 +1382,25 @@ long long __stdcall TrayAndHud::tray_wnd_proc(void* hwnd_p, unsigned int msg, un
                 return 0;
             }
             break;
+        case kMsgShowPermsDialog:
+            self->show_permissions_dialog_ui(wp != 0);
+            return 0;
         case kMsgUpdateUi:
             self->update_tray_icon();
             self->apply_hud_visibility();
             if (self->hud_hwnd_) {
-                InvalidateRect(static_cast<HWND>(self->hud_hwnd_), nullptr, FALSE);
+                HWND hh = static_cast<HWND>(self->hud_hwnd_);
+                if (IsWindowVisible(hh)) {
+                    HudState s;
+                    {
+                        std::lock_guard<std::mutex> lk(self->mtx_);
+                        s = self->state_;
+                    }
+                    HudPaintKey key = self->compute_hud_paint_key(s);
+                    if (!self->has_hud_paint_key_ || !(key == self->last_hud_paint_key_)) {
+                        InvalidateRect(hh, nullptr, FALSE);
+                    }
+                }
             }
             return 0;
         case kMsgTrayIcon:
@@ -1086,6 +1425,23 @@ long long __stdcall TrayAndHud::tray_wnd_proc(void* hwnd_p, unsigned int msg, un
             else if (id == kMenuTrimRam && self->cb_.on_trim_ram) self->cb_.on_trim_ram();
             else if (id == kMenuStopAi && self->cb_.on_stop_ai) self->cb_.on_stop_ai();
             else if (id == kMenuToggleBg && self->cb_.on_toggle_bg_pause) self->cb_.on_toggle_bg_pause();
+            else if (id == kMenuToggleAutostart && self->cb_.on_toggle_autostart) {
+                bool cur = false;
+                {
+                    std::lock_guard<std::mutex> lk(self->mtx_);
+                    cur = self->state_.autostart_enabled;
+                }
+                self->cb_.on_toggle_autostart(!cur);
+            }
+            else if (id == kMenuInstallElevated && self->cb_.on_install_elevated_task) {
+                self->cb_.on_install_elevated_task();
+            }
+            else if (id == kMenuOpenPermsDlg) {
+                self->open_permissions_dialog();
+            }
+            else if (id == kMenuUninstall && self->cb_.on_uninstall) {
+                self->cb_.on_uninstall();
+            }
             else if (id == kMenuQuit && self->cb_.on_quit) self->cb_.on_quit();
             return 0;
         }

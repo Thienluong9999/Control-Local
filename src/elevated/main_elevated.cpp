@@ -68,10 +68,8 @@ std::wstring join_w(std::wstring_view dir, std::wstring_view name) {
     return out;
 }
 
-// ============================================================
 // STRICTLY READ-ONLY Storage Deep Scan & NTFS MFT Fast Search
 // ZERO file deletion APIs are called anywhere in this section.
-// ============================================================
 
 struct MftDirNode {
     uint64_t parent_frn = 0;

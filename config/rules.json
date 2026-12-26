@@ -20,5 +20,6 @@
   "proposal_timeout_sec": 60,
   "poll_interval_normal_ms": 1000,
   "poll_interval_shed_ms": 5000,
-  "hud_auto_hide_fullscreen": true
+  "hud_auto_hide_fullscreen": true,
+  "onboarding_done": false
 }

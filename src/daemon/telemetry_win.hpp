@@ -20,12 +20,13 @@ public:
     WinTelemetry& operator=(const WinTelemetry&) = delete;
 
     bool init();
-    void poll_system(TelemetrySnapshot& snap, double ram_warn_gb);
+    void poll_system(TelemetrySnapshot& snap, double ram_warn_gb, bool include_igpu = false);
     std::vector<ProcessInfo> poll_processes(const TelemetrySnapshot& snap,
                                             const std::unordered_map<uint32_t, double>& pid_vram_mb,
                                             size_t max_count = 64);
 
 private:
+    void ensure_igpu_query_initialized();
     double sample_cpu_pct();
     double sample_cpu_mhz(bool pdh_ok);
     void sample_cpu_temp(TelemetrySnapshot& snap, bool pdh_ok);
@@ -40,11 +41,15 @@ private:
     uint64_t prev_user_ = 0;
     bool has_prev_cpu_ = false;
 
-    void* pdh_query_ = nullptr;
+    void* pdh_fast_query_ = nullptr;
+    void* pdh_igpu_query_ = nullptr;
     void* pdh_gpu_counter_ = nullptr;
     void* pdh_cpu_perf_counter_ = nullptr;
     void* pdh_thermal_hp_counter_ = nullptr;
     void* pdh_thermal_counter_ = nullptr;
+    bool pdh_igpu_init_attempted_ = false;
+    int64_t last_igpu_poll_ms_ = 0;
+    double cached_igpu_util_pct_ = 0.0;
     std::vector<std::wstring> igpu_luid_tokens_;
 
     std::string cpu_name_;
