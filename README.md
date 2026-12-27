@@ -35,6 +35,11 @@
   - **Broad PC Compatibility:** automatically discovers all fixed drives (`C:, D:, F:, ...`), detects Desktop PCs without a battery (`Nguồn điện (AC)` instead of a fake `100%`), and supports both **Intel and AMD iGPU** utilization telemetry.
   - RAM warning/critical colors and chart reference lines on both the Mini Hardware Bar and Dashboard adapt dynamically to your calibrated rules.
   - The offline Tiny-ML trainer (`tools/train_gatekeeper.py`) also auto-detects host RAM/VRAM (with optional `--ram-gb` and `--vram-mb` overrides) to scale synthetic training and regression tests proportionally.
+- **NVIDIA GPU Support & Optimization (Plus Intel / AMD iGPU Compatibility):**
+  - **Direct NVIDIA NVML Telemetry (`nvml.dll`):** reads real-time GPU utilization (`%`), memory controller utilization, temperature (`°C`), VRAM used/free/total, **per-PID graphics & compute VRAM usage**, power draw (`W`), graphics/memory clocks (`MHz`), and P-state on NVIDIA GeForce/RTX/GTX GPUs (GPU index `0`), with zero Ring-0 drivers.
+  - **Zero dGPU VRAM Footprint:** the daemon, Mini Hardware Bar, and Gaming OSD never load `d3d11.dll` (**0 MiB NVIDIA VRAM**). On dual-GPU systems (Intel/AMD iGPU + NVIDIA dGPU), the Dashboard (`--ui`) automatically renders on the integrated GPU and sets `GpuPreference=1` to avoid waking or consuming VRAM on the NVIDIA card.
+  - **GPU-Aware Calibration, Routing & Protection:** first-run calibration scales `wake_ai_min_vram_free_mb` to your card's actual VRAM, Tab 3 manages per-app Windows GPU Preferences (`iGPU` / `dGPU`), thermal protection monitors sustained NVIDIA temperatures, and `SELF_SHED` instantly stops optional Local AI processes to free VRAM for games.
+  - **Single-GPU & AMD Notes:** on desktop PCs with only a discrete NVIDIA GPU (no iGPU), NVML monitoring and Gaming OSD work at full fidelity while the optional Dashboard safely falls back to software WARP DX11 so it stays off the dGPU. On iGPU-only Intel/AMD systems, NVML metrics gracefully report `N/A` while PDH iGPU utilization and ETW FPS remain active.
 - **Anti-Cheat Safe by Design:** Zero `PROCESS_VM_READ`/`PROCESS_VM_WRITE`, zero `PROCESS_ALL_ACCESS`, zero Ring-0 drivers (`WinRing0`), zero global hooks (`SetWindowsHook`), and zero `CreateRemoteThread`. Protected system processes and known Anti-Cheat binaries are on an immutable deny-list.
 - **Hybrid 3-Layer Decision Engine:**
   1. **Deterministic Rules** (calibrated RAM/VRAM/thermal thresholds, hysteresis, self-shedding during heavy games/workloads).
@@ -55,9 +60,11 @@
 
 ---
 
-## Tested Environment
+## Supported GPUs & Tested Environment
 
-- **Hardware / OS:** Windows 11 x64 dual-GPU laptop (Intel iGPU + NVIDIA RTX dGPU, 24 GB RAM).
+- **Dedicated GPUs:** Full telemetry, per-PID VRAM, thermal guard, and Gaming OSD GPU metrics supported for **NVIDIA GPUs** via NVML (`nvml.dll`, GPU index `0`).
+- **Integrated GPUs:** Intel (`0x8086`) and AMD Radeon iGPU utilization telemetry via DXGI/PDH; dual-GPU Dashboard rendering pins to the iGPU automatically.
+- **Tested Environment:** Windows 11 x64 dual-GPU laptop (Intel iGPU + NVIDIA RTX dGPU, 24 GB RAM).
 - **On-Demand AI Classifier:** Tested with **Spark-X 2.6 4B** (via `llama-server.exe`).
   > **Recommendation:** For classification and storage advice, use a compact **3B–8B tool-calling / JSON-instruction GGUF model** rather than a pure coding model. Pure coding models tend to be verbose or less reliable at strict schema adherence.
 
