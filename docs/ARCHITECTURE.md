@@ -213,7 +213,7 @@ All actions route through `ControllerRegistry` (`src/controllers/controller_regi
 
 ---
 
-## 8. Gaming OSD & Anti-Cheat-Safe ETW FPS Subsystem (v1.5.1)
+## 8. Gaming OSD & Anti-Cheat-Safe ETW FPS Subsystem (v1.4.1)
 
 The Gaming OSD runs entirely inside `ControlLocal.exe --daemon` with zero DirectX/Vulkan hooking, zero DLL injection, zero `d3d11.dll` dependency, and **0 MiB dGPU VRAM**.
 

@@ -10,13 +10,13 @@
 
 ## Key Features
 
-- **Single-EXE Multi-Call Design & Ultra-Low Footprint (v1.5.0):**
+- **Single-EXE Multi-Call Design & Ultra-Low Footprint (v1.4.1):**
   - Ships as **one standalone native binary: `ControlLocal.exe`** (static `/MT` CRT, zero VC++ Redistributables required), dispatching into isolated runtime roles via CLI flags (`--daemon`, `--ui`, `--elevated`, `--install-task`, `--uninstall`) while delay-loading DX11/UI DLLs:
   - **Background Daemon (`ControlLocal.exe` / `--daemon`):** idles around **~8–14 MB RAM**, **`< 0.5%` CPU idle** (ETW stopped at desktop -> `~0.03%` CPU), and **0 MiB dGPU VRAM** (headless, DX11 never loaded, zero periodic `EmptyWorkingSet` page-fault thrashing, zero periodic `schtasks.exe` spawning). Double-clicking `ControlLocal.exe` while the daemon is already running automatically opens/focuses the Dashboard.
   - **Dashboard UI (`ControlLocal.exe --ui`):** instant launch with a pre-rendered live Frame 1 (no white flash or `[OFFLINE]` blink), smooth **60 FPS VSync Flip-Model DX11** (`DXGI_SWAP_EFFECT_FLIP_DISCARD`) rendered on the **Intel/AMD integrated GPU** with event-driven idle (`MsgWaitForMultipleObjects`, **`< 0.5%` CPU** when still), and exits cleanly when closed (**0 MB retained RAM**).
   - **Elevated Helper (`ControlLocal.exe --elevated --from-task`):** runs only on demand via a 1-time Scheduled Task and exits immediately (**0 MB retained RAM**).
   - **Zero-Command First-Run Setup & Permissions Dialog:** on first launch, `ControlLocal.exe` opens a compact permissions window where you can tick **Auto-start & run in background with Windows** (~8 MB RAM, 0 MiB VRAM, no Admin needed) and optionally enable the **1-time Admin Helper** (Read-Only MFT Deep Scan, Standby Purge, and ETW FPS permission, 1 UAC prompt) — without pasting any PowerShell commands. You can re-open or toggle permissions anytime from the System Tray **`Quyền & Hệ thống`** submenu or Dashboard **`Cài đặt`**.
-- **v1.5.1 Gaming OSD & Real-Time FPS (Anti-Cheat Safe, 0 MiB dGPU VRAM):**
+- **v1.4.1 Gaming OSD & Real-Time FPS (Anti-Cheat Safe, 0 MiB dGPU VRAM):**
   - **Real-time FPS metrics via Windows ETW:** live **FPS**, **Frametime (ms)**, **Average FPS**, **1% Low FPS**, **0.1% Low FPS** (optional toggle), and a **Frametime / FPS graph** collected via kernel Event-ID-filtered Windows ETW (`DXGI`, `D3D9`, `DxgKrnl`) with zero DLL injection, zero DirectX/Vulkan hooks, zero memory reads, and **0 MiB dGPU VRAM**.
   - **Auto-Morph between Desktop and Game/3D:** shows the classic Mini Hardware Bar on the desktop with ETW stopped (`~0.03%` CPU), automatically hides the Mini Bar and shows the translucent click-through Gaming OSD after entering a game/3D app (`1.5s` hysteresis; desktop, launchers, browsers, IDEs, and media players are excluded even in fullscreen or `Gaming` mode). Closing a game process restores the classic Mini Bar (`HWND_TOPMOST`) in **`< 1s`**, while Alt-Tabbing while the game remains running uses the configurable delay (`1–8s`, default **`3s`**).
   - **MSI Afterburner-style customizable OSD:** defaults to the 5 core FPS metrics (plus API/app tag) and lets you toggle individual **GPU** (`%`, `°C`, VRAM, Power `W`, Clock `MHz`), **CPU** (`%`, `°C`, turbo clock), and **System** (`RAM`, `Battery/AC`, Clock `HH:MM`) metrics inside **Dashboard `Cài đặt` -> `Gaming OSD (MSI)`**. Includes **4 one-click presets**, a **30s live preview**, **4 auto-fit layouts** (`card`, `msi` vertical table, `strip`, `minimal`), **4 color themes** (`modern`, `msi_classic`, `neon`, `mono`), scale **`85–140%`**, refresh **`2 / 4 / 8 Hz`**, border and graph height (`24 / 34 / 48 px`) options, 4 corners or drag-unlock positioning, and **0–90% flat alpha transparency** with zero DWM blur-behind overhead.
@@ -165,7 +165,7 @@ All three surfaces use the exact same mode names and semantic colors so the acti
 | **`Eco`** | Cyan | Aggressive power-saving & background efficiency |
 | **`Manual`** | Gray | Pauses all automated interventions while keeping telemetry and manual controls active |
 
-### Gaming OSD & Real-Time FPS (v1.5.1)
+### Gaming OSD & Real-Time FPS (v1.4.1)
 Control Local switches automatically between the desktop **Mini Hardware Bar** and a translucent click-through **Gaming OSD**:
 
 - **Desktop state:** classic Mini Hardware Bar is shown; ETW tracing is stopped (`~0.03%` CPU).

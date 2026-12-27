@@ -164,7 +164,7 @@ nvidia-smi --query-gpu=memory.used,memory.free,utilization.gpu --format=csv
    - **No periodic `schtasks.exe` spawning** — use `GetFileAttributesW` on `%WINDIR%\System32\Tasks\ControlLocalElevated` for status checks, reserving `schtasks.exe` strictly for explicit install/uninstall actions.
    - **Keep-alive overlapped IPC must honor `stop_event_`** on every wait (`OVERLAPPED` read/write/connect) so daemon shutdown never hangs waiting on an idle connected Dashboard pipe.
    - **Keep `pdh_igpu_query_` lazy & UI-gated** (`include_igpu == true` only while the Dashboard is open) and keep UI snapshot reads zero-copy via `std::shared_ptr<const UiSnapshotData>`.
-8. **Gaming OSD & ETW Invariants (v1.5.0+):**
+8. **Gaming OSD & ETW Invariants (v1.4.1+):**
    - **Zero DWM blur-behind:** `FpsOverlay` must use flat premultiplied ARGB `UpdateLayeredWindow` only — never `DwmEnableBlurBehindWindow`, Acrylic, or Mica.
    - **Zero `d3d11.dll` in daemon:** keep `FpsOverlay` and `FpsEtwMonitor` pure Win32 / GDI DIB with zero graphics DLL dependencies.
    - **Zero game hooks or memory reads:** FPS telemetry must come strictly from kernel-filtered ETW events (never DirectX/Vulkan hooks, DLL injection, or `PROCESS_VM_READ`).
