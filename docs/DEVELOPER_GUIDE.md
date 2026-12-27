@@ -23,8 +23,8 @@ Control Local/
 │   ├── tool_grammar.gbnf            # GBNF schema for process/action proposals
 │   ├── storage_grammar.gbnf         # GBNF schema for storage advice
 │   ├── gatekeeper_model.json        # Embedded 16-feature Tiny-ML GBDT model
-│   ├── rules.json                   # Default runtime thresholds & polling template
-│   ├── rules.local.json             # Gitignored first-run calibrated overrides (user machine only)
+│   ├── rules.json                   # Generic default thresholds & polling template (ram_is_flex_dual: false, ai_emergency_ram_free_gb: 0.8)
+│   ├── rules.local.json             # Gitignored per-machine calibrated overrides (e.g., Flex Dual RAM limits)
 │   └── safety_allowlist.json        # Allowlisted services & Anti-Cheat deny-list
 ├── scripts/
 │   ├── build.ps1                    # CMake + MSVC Release/Debug builder (static /MT CRT)
@@ -50,7 +50,7 @@ Control Local/
 │           └── settings_advanced.cpp
 ├── tests/                           # C++ unit & regression tests (CTest, incl. test_fps_metrics.cpp)
 └── tools/
-    └── train_gatekeeper.py          # Hardware-adaptive offline GBDT trainer (--ram-gb, --vram-mb)
+    └── train_gatekeeper.py          # Hardware-adaptive offline GBDT trainer (24-case safety suite, --ram-gb, --vram-mb)
 ```
 
 ---
@@ -156,7 +156,7 @@ nvidia-smi --query-gpu=memory.used,memory.free,utilization.gpu --format=csv
 4. **Storage Safety Allowlist & Scope Isolation (Non-Negotiable):**
    - Only the deterministic C++ Verified Junk allowlist may assign `risk == "safe"`. Local AI (`apply_ai_advice`) may explain items or downgrade to `"keep"`, and MUST NEVER promote a non-`"safe"` candidate to `"safe"`.
    - Default `duplicates` and `large_files` cleanup scans MUST NOT traverse OS/app/game install directories (`should_prune_user_cleanup_dir_w()`) and `duplicates` MUST exclude binary/system/VM extensions (`is_system_or_app_binary_ext_w()`).
-5. **Public Repository Hygiene:** Never commit personal paths, local overrides (`config/rules.local.json`, `config/ai_profiles.local.json`), logs (`logs/`), runtime state (`data/`), or machine-specific hardware/app names.
+5. **Public Repository Hygiene:** Never commit personal paths, local overrides (`config/rules.local.json`, `config/ai_profiles.local.json`), logs (`logs/`), runtime state (`data/`), or machine-specific hardware/app names. Keep `config/rules.json` generic (`ram_is_flex_dual: false`, `ram_dual_channel_limit_gb: 0.0`, `ai_emergency_ram_free_gb: 0.8`, `ai_emergency_ram_sustain_sec: 5`); place per-machine Flex Dual overrides only in gitignored `config/rules.local.json`.
 6. **Compiler & Clean-Code Discipline:** Build with `/W4 /permissive- /utf-8` on MSVC C++20 and keep warnings at zero. Keep comments concise and free of decorative `====` / `----` divider banners.
 7. **Performance Engineering Invariants (v1.4.0+):**
    - **No periodic `EmptyWorkingSet` loops** in the daemon and **no Frame-1 UI trim** right after first render; working-set trimming may run only at meaningful idle/state transitions (once after daemon startup stabilizes, Mini Bar hide, entering `SELF_SHED`, storage scan end/cancel, or UI minimize/prolonged unfocus).
@@ -170,3 +170,11 @@ nvidia-smi --query-gpu=memory.used,memory.free,utilization.gpu --format=csv
    - **Zero game hooks or memory reads:** FPS telemetry must come strictly from kernel-filtered ETW events (never DirectX/Vulkan hooks, DLL injection, or `PROCESS_VM_READ`).
    - **ETW stopped when idle:** `FpsEtwMonitor` must stop whenever the daemon is in desktop Mini Bar mode with no game/preview active so idle CPU stays near `~0.03%`.
    - **4 Hz dirty-checked timer:** kill the `FpsOverlay` redraw timer completely while hidden and reallocate the DIB buffer only on size or DPI change.
+9. **Local AI Isolation & Contention-Aware Safety (v1.5.1+):**
+   - **Managed vs External AI separation:** Never add global process kills (`kill_processes_by_name_fast("llama-server.exe")`) to automatic `stop_ai`, `thermal_protect`, or default user `Stop AI`. Route automated stops through `stop_managed_local_ai()`, filter forbidden system/self/shell/anti-cheat names on `stop_processes`/`force_all`, and allow `force_all: true` strictly when `req.origin == "user"` (gated by the UI confirmation modal).
+   - **Lifecycle serialization & anti-PID-reuse:** Hold `g_lifecycle_mtx -> g_ai_mtx` across `start_profile`, `stop_ai`, and `stop_managed_local_ai`. Track `{pid, creation_time}` (`query_process_creation_time` / `is_same_process_instance`), validate PID strings with `parse_strict_pid` (never `std::stoul`), check `AssignProcessToJobObject`/`ResumeThread` strictly, and invoke `cmd.exe`/`powershell.exe` via explicit `System32` paths.
+   - **`cleanup_dirs` safety gate:** Never clean profile directories while any managed or external AI process is still running (`!is_local_ai_running(nullptr)`). Gate every root via `SafetyGuard::is_path_safe_to_delete` and reject `FILE_ATTRIBUTE_REPARSE_POINT` on roots and children.
+   - **Internal classifier & `AiBridge` protection:** Always register the port-`8089` classifier PID via `register_internal_classifier_pid()` (checked via `is_internal_classifier_pid()`) and clear it to `0` after termination. Keep pre-flight port/VRAM/AI contention checks, early exit on dead process handle, and strict JSON `status == "ok"` `/health` parsing.
+   - **Working-set, EcoQoS & Pause protection:** Keep `is_local_ai_process()` and `is_internal_classifier_pid()` protected in `SafetyGuard::is_protected_process(..., for_kill=false)`, `MemoryController::trim_background_apps`, `BackgroundController::pause_bg_group`, and the `eco_trim` loop.
+   - **Wall-clock timers, atomics & IPC merge:** Keep `self_shed_active` as `std::atomic<bool>`, publish fresh `telemetry`/`top_processes` before trim/EcoQoS/thermal/shed, reset sustain timers in `ManualPause`/`AiCoding`, enforce the `3s` `ml_shed_since_ms` sustain gate, serialize `audit.jsonl` via `audit_io_mtx_`, use deep non-null partial JSON merge with `poll_interval_normal_ms >= 250` and monotonic calibration bounds (`clamp_rules_bounds`), and close/reset `g_ai_job` in `stop_managed_local_ai()` after `TerminateJobObject` completes cleanly.
+   - **WDDM VRAM fallback & ML/telemetry hygiene:** Keep the user-mode PDH `\GPU Process Memory(*)\Dedicated Usage` fallback (filtered by NVIDIA DXGI LUID) for WDDM `~0ULL` responses. Exclude `is_local_ai_process()` from `bg_heavy_ram_gb` and `unknown_heavy_count`, exclude idle browser/IDE/chat apps from `non_ai_gpu_contending`, mask `f6` to `0.0` when `ai_running && !non_ai_gpu_contending`, restrict passive `data/telemetry.csv` logging to `OperatingMode::Auto`, and restrict `weight = 5.0` Gold Labels to valid `reject_proposal` and `tiny_ml`/`spark_ai` rollback. Keep `train_gatekeeper.py` passing all 24 Safety Regression Suite cases on both numpy and `--pure-python`.

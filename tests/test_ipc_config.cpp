@@ -61,7 +61,12 @@ int main() {
             CL_CHECK(cal.ram_warn_gb >= 4.0);
             CL_CHECK(cal.ram_warn_gb < cal.ram_critical_gb);
             CL_CHECK(cal.ram_critical_gb < ram_gb);
-            CL_CHECK(cal.self_shed_ram_free_gb >= 1.5 && cal.self_shed_ram_free_gb <= 4.0);
+            CL_CHECK(cal.self_shed_ram_free_gb >= 1.0 && cal.self_shed_ram_free_gb <= 2.5);
+            if (ram_gb >= 12.0) {
+                CL_CHECK(cal.self_shed_ram_free_gb < (ram_gb - cal.ram_critical_gb));
+            } else {
+                CL_CHECK(cal.self_shed_ram_free_gb <= (ram_gb - cal.ram_critical_gb));
+            }
             CL_CHECK(cal.wake_ai_min_ram_free_gb >= 3.0 && cal.wake_ai_min_ram_free_gb <= 8.0);
             if (vram_mb <= 500.0) {
                 CL_CHECK(cal.wake_ai_min_vram_free_mb == 0.0);
@@ -70,15 +75,39 @@ int main() {
             }
         }
     }
+    auto c237 = cl::calibrate_rules_for_hardware(base_rules, 23.71, 4096.0);
+    CL_CHECK(c237.self_shed_ram_free_gb < (23.71 - c237.ram_critical_gb));
     auto c16 = cl::calibrate_rules_for_hardware(base_rules, 16.0, 4096.0);
     CL_CHECK(c16.ram_warn_gb == 11.0 && c16.ram_critical_gb == 14.0 && c16.wake_ai_min_vram_free_mb == 2700.0);
     auto c32 = cl::calibrate_rules_for_hardware(base_rules, 32.0, 12288.0);
     CL_CHECK(c32.ram_warn_gb == 22.5 && c32.ram_critical_gb == 28.0 && c32.wake_ai_min_vram_free_mb == 4500.0);
+
+    // Partial JSON merge & omitted-key defaults for RulesConfig
+    {
+        cl::RulesConfig partial_defaults = nlohmann::json{{"ai_emergency_ram_sustain_sec", 7}}.get<cl::RulesConfig>();
+        CL_CHECK(partial_defaults.ai_emergency_ram_sustain_sec == 7);
+        CL_CHECK(partial_defaults.ai_emergency_ram_free_gb == 0.8);
+        CL_CHECK(partial_defaults.poll_interval_normal_ms == 1000);
+        CL_CHECK(partial_defaults.hud_dock_edge == "top");
+
+        nlohmann::json merged = c237;
+        merged["ram_is_flex_dual"] = true;
+        merged["ram_dual_channel_limit_gb"] = 16.0;
+        merged.merge_patch(nlohmann::json{{"ai_emergency_ram_sustain_sec", 9}});
+        auto merged_rt = merged.get<cl::RulesConfig>();
+        CL_CHECK(merged_rt.ai_emergency_ram_sustain_sec == 9);
+        CL_CHECK(merged_rt.ram_is_flex_dual == true);
+        CL_CHECK(merged_rt.ram_dual_channel_limit_gb == 16.0);
+        CL_CHECK(merged_rt.ram_warn_gb == c237.ram_warn_gb);
+        CL_CHECK(merged_rt.ram_critical_gb == c237.ram_critical_gb);
+    }
     // Round-trip new RulesConfig fields via JSON
     c16.hud_dock_edge = "right";
     c16.hud_pos_x = 1234;
     c16.hud_pos_y = 240;
     c16.onboarding_done = true;
+    c16.ai_emergency_ram_free_gb = 1.1;
+    c16.ai_emergency_ram_sustain_sec = 9;
     nlohmann::json rj = c16;
     auto c16_rt = rj.get<cl::RulesConfig>();
     CL_CHECK(c16_rt.auto_calibrated == true);
@@ -88,6 +117,8 @@ int main() {
     CL_CHECK(c16_rt.hud_pos_x == 1234);
     CL_CHECK(c16_rt.hud_pos_y == 240);
     CL_CHECK(c16_rt.onboarding_done == true);
+    CL_CHECK(c16_rt.ai_emergency_ram_free_gb == 1.1);
+    CL_CHECK(c16_rt.ai_emergency_ram_sustain_sec == 9);
 
     // 2d. Round-trip new TelemetrySnapshot fields via JSON
     cl::TelemetrySnapshot ts;
@@ -98,6 +129,11 @@ int main() {
     ts.cpu_temp_available = true;
     ts.gpu_name = "Test GPU";
     ts.has_battery = false;
+    ts.ai_managed_running = true;
+    ts.ai_external_running = true;
+    ts.ai_vram_mb = 3120.5;
+    ts.non_ai_vram_mb = 480.25;
+    ts.non_ai_gpu_contending = true;
     nlohmann::json tj = ts;
     auto ts_rt = tj.get<cl::TelemetrySnapshot>();
     CL_CHECK(ts_rt.cpu_name == "Test CPU");
@@ -107,13 +143,25 @@ int main() {
     CL_CHECK(ts_rt.cpu_temp_available == true);
     CL_CHECK(ts_rt.gpu_name == "Test GPU");
     CL_CHECK(ts_rt.has_battery == false);
+    CL_CHECK(ts_rt.ai_managed_running == true);
+    CL_CHECK(ts_rt.ai_external_running == true);
+    CL_CHECK(ts_rt.ai_vram_mb == 3120.5);
+    CL_CHECK(ts_rt.non_ai_vram_mb == 480.25);
+    CL_CHECK(ts_rt.non_ai_gpu_contending == true);
 
     // Missing optional fields keep defaults cleanly
     cl::TelemetrySnapshot ts_def = nlohmann::json::object().get<cl::TelemetrySnapshot>();
     CL_CHECK(ts_def.has_battery == true);
     CL_CHECK(ts_def.cpu_temp_available == false);
     CL_CHECK(ts_def.cpu_temp_c == 0.0);
+    CL_CHECK(ts_def.ai_managed_running == false);
+    CL_CHECK(ts_def.ai_external_running == false);
+    CL_CHECK(ts_def.ai_vram_mb == 0.0);
+    CL_CHECK(ts_def.non_ai_vram_mb == 0.0);
+    CL_CHECK(ts_def.non_ai_gpu_contending == false);
     cl::RulesConfig rc_def = nlohmann::json::object().get<cl::RulesConfig>();
+    CL_CHECK(rc_def.ai_emergency_ram_free_gb == 0.8);
+    CL_CHECK(rc_def.ai_emergency_ram_sustain_sec == 5);
     CL_CHECK(rc_def.hud_dock_edge == "top");
     CL_CHECK(rc_def.hud_pos_x == -1);
     CL_CHECK(rc_def.hud_pos_y == -1);

@@ -85,6 +85,7 @@ public:
                     if (pid <= 4 || pid == self_pid) continue;
                     std::string exe;
                     win::query_process_image_path(pid, exe);
+                    if (is_local_ai_process(pid, exe)) continue;
                     if (ctx_ && ctx_->is_protected_process && ctx_->is_protected_process(pid, exe, false)) continue;
                     if (req.origin != "user" && ctx_ && ctx_->is_user_pinned && !exe.empty() && ctx_->is_user_pinned(exe)) continue;
 

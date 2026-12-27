@@ -60,7 +60,7 @@ flowchart TB
 - **Intel & AMD iGPU Telemetry (Lazy On-Demand):** `query_igpu_luid_tokens()` collects DXGI hardware adapter LUIDs where `VendorId != 0x10DE` (skipping software adapters), covering both Intel and AMD Radeon integrated GPUs. The `\GPU Engine(*)\Utilization Percentage` counter lives in a separate lazily initialized `pdh_igpu_query_` and is only collected when `include_igpu == true` (i.e., while the Dashboard is open), eliminating ~2 s startup overhead and idle CPU waste when the Dashboard is closed.
 - **Single-Read GPU Preferences & Zero-Spawn Task Checks:** `win::load_all_user_gpu_prefs()` opens `HKCU\Software\Microsoft\DirectX\UserGpuPreferences` once per telemetry scan cycle (replacing per-process Registry opens). `is_elevated_task_installed()` checks `%WINDIR%\System32\Tasks\ControlLocalElevated` via `GetFileAttributesW` (~0.01 ms, zero `schtasks.exe` spawning).
 - **Dynamic Fixed Drives & Desktop AC Detection:** Discovers fixed drives dynamically via `GetLogicalDriveStringsW` + `GetDriveTypeW == DRIVE_FIXED` (capped at 8). Detects battery-less desktops via `BatteryFlag & 128` (`has_battery = false`).
-- **NVIDIA NVML Integration & GPU Name Caching:** `telemetry_nvml.cpp` dynamically loads `nvml.dll` (`nvmlInit_v2`, index `0`) to collect GPU/memory utilization, temperature, power draw, graphics/memory clocks, P-state, VRAM totals, and per-PID graphics/compute VRAM usage (`nvmlDeviceGetGraphicsRunningProcesses_v3` / `nvmlDeviceGetComputeRunningProcesses_v3`). `nvmlDeviceGetName` is resolved once during initialization and cached for `snap.gpu_name`. If `nvml.dll` is absent (iGPU-only systems), `nvml_available` cleanly defaults to `false`. On NVIDIA-only desktops without an iGPU, `select_igpu_adapter()` in `main_ui.cpp` falls back to `D3D_DRIVER_TYPE_WARP` so the Dashboard never consumes dGPU VRAM.
+- **NVIDIA NVML Integration, WDDM PDH Fallback & GPU Name Caching:** `telemetry_nvml.cpp` dynamically loads `nvml.dll` (`nvmlInit_v2`, index `0`) to collect GPU/memory utilization, temperature, power draw, graphics/memory clocks, P-state, VRAM totals, and per-PID graphics/compute VRAM usage (`nvmlDeviceGetGraphicsRunningProcesses_v3` / `nvmlDeviceGetComputeRunningProcesses_v3`). When NVML returns `NVML_VALUE_NOT_AVAILABLE` (`~0ULL`) on WDDM or reports VRAM >= `200 MB` with an empty process map, it falls back to a persistent user-mode PDH query on `\GPU Process Memory(*)\Dedicated Usage` filtered by the NVIDIA DXGI adapter LUID (`VendorId == 0x10DE`, lowercase `luid_0x<8hex>_0x<8hex>`), ignoring system PIDs (`pid <= 4`) and cleaned up in `~NvmlTelemetry()`. `nvmlDeviceGetName` is resolved once during initialization and cached for `snap.gpu_name`. If `nvml.dll` is absent (iGPU-only systems), `nvml_available` cleanly defaults to `false`. On NVIDIA-only desktops without an iGPU, `select_igpu_adapter()` in `main_ui.cpp` falls back to `D3D_DRIVER_TYPE_WARP` so the Dashboard never consumes dGPU VRAM.
 - **Sleep / Hibernate Wake Clamp:** `main_daemon.cpp` clamps per-tick `elapsed_mins <= 0.25` in `telemetry_loop()` so waking from sleep never inflates `AppProfiler` active time.
 - **Event-Driven Flip-Model DX11 UI (`src/ui/`):** `create_device_d3d()` selects the iGPU adapter (`VendorId != 0x10DE`) and prefers `DXGI_SWAP_EFFECT_FLIP_DISCARD` (`IDXGIFactory2::CreateSwapChainForHwnd`, with fallback to `DXGI_SWAP_EFFECT_DISCARD`) with **VSync (`Present(1, 0)`)** for tear-free 60 FPS interaction. When idle (`> 1.5 s` without input or active tasks), the render loop sleeps on `MsgWaitForMultipleObjects(..., QS_ALLINPUT)` (`< 0.5%` CPU) and wakes in `< 1 ms` on input or `WM_APP` snapshot notification. `UiState` publishes immutable `std::shared_ptr<const UiSnapshotData>` for **zero-copy** reads on the render thread, and `wait_first_snapshot()` delays `ShowWindow()` until live data and the optimized Vietnamese font atlas are ready (no blank flash or `[OFFLINE]` blink).
 - **Mini Bar Persistence & Fullscreen Auto-Hide:** `RulesConfig` persists `hud_dock_edge` (`"top"|"bottom"|"left"|"right"`), `hud_pos_x`, and `hud_pos_y` in gitignored `config/rules.local.json`. `TrayAndHud` caches DPI-scoped `HFONT` objects, dirty-checks telemetry before `InvalidateRect`, handles 4-edge auto-rotation (horizontal ↔ vertical), `WM_DISPLAYCHANGE` / `WM_DPICHANGED` re-clamping, and auto-hide for both Exclusive and Borderless Fullscreen (`is_exclusive_fullscreen || is_fullscreen`).
@@ -91,10 +91,10 @@ flowchart TB
 | `toggle_hud` | Shows/hides the Mini Hardware Bar (`Ctrl+Alt+H`) |
 | `set_hud_dock` | Pins the Mini Hardware Bar to `"top" \| "bottom" \| "left" \| "right"` via `TrayAndHud::set_dock_edge()` and persists to `config/rules.local.json` |
 | `retrain_ml` | Launches offline GBDT retraining (`tools/train_gatekeeper.py`) |
-| `update_rules` | Updates and persists runtime thresholds to gitignored `config/rules.local.json` |
+| `update_rules` | Deep non-null partial JSON merge into runtime thresholds with `clamp_rules_bounds` (`poll_interval_normal_ms >= 250`, AI emergency RAM bounds) and atomic persist to `config/rules.local.json` |
 | `calibrate_rules` | Re-calibrates RAM/VRAM thresholds from host hardware (`70%` warn / `88%` critical) and saves to `config/rules.local.json` |
 | `query_extras` | Queries GPU prefs, HKCU startup apps, allowlisted services, AI profiles, and task status |
-| `save_ai_profiles` | Saves user Local AI & extension profiles to gitignored `config/ai_profiles.local.json` |
+| `save_ai_profiles` | Deep non-null merge (preserving `classifier` when omitted) and saves user Local AI & extension profiles to gitignored `config/ai_profiles.local.json` |
 | `trigger_ai_classify` | Runs the on-demand classifier for ambiguous running processes |
 | `storage_scan_start` | Starts an async background storage scan (`quick_junk`, `large_files`, `duplicates`, `custom_folder`, `admin_deep_scan`) |
 | `storage_search` | Runs fast file search (multi-token, glob, `ext:`, size/age filters, optional read-only admin MFT) |
@@ -106,12 +106,12 @@ flowchart TB
 | `open_permissions_dialog` | Re-opens the First-Run Setup & Permissions Dialog |
 | `uninstall_app` | Launches `ControlLocal.exe --uninstall` (optional `purge_data`) to cleanly remove processes, autostart, GPU pref, and optional task/data |
 | `toggle_fps_overlay` | Manually toggles the Gaming OSD on/off (manual override cleared on the next game-state transition) |
-| `update_osd_config` | Persists `RulesConfig::osd` (`OsdConfig` / `OsdMetricsConfig`) to `config/rules.local.json` and updates the live OSD immediately |
+| `update_osd_config` | Deep non-null merge into `RulesConfig::osd` (`OsdConfig` / `OsdMetricsConfig`), persists to `config/rules.local.json`, and updates the live OSD immediately |
 | `preview_osd` | Enables 30-second live preview mode using synthetic FPS samples (incl. `low_01pct_fps`) alongside real CPU/GPU/RAM telemetry |
 | `reset_fps_stats` | Resets session Average FPS, 1% Low FPS, and 0.1% Low FPS counters in `FpsMetricsEngine` |
 | `toggle_fps_drag_unlock` | Toggles drag-unlock mode on `FpsOverlay` to reposition the OSD and save `custom_x`/`custom_y` |
 
-`get_snapshot` also exposes `fps_osd_visible`, `fps_osd_preview`, and `fps_osd_drag_unlocked`, alongside `TelemetrySnapshot::fps` (`FpsTelemetry`).
+`get_snapshot` also exposes `fps_osd_visible`, `fps_osd_preview`, and `fps_osd_drag_unlocked`, alongside `TelemetrySnapshot::fps` (`FpsTelemetry`), plus the v1.5.1 AI isolation and contention fields: `ai_managed_running`, `ai_external_running`, `ai_vram_mb`, `non_ai_vram_mb`, and `non_ai_gpu_contending`.
 
 ---
 
@@ -122,12 +122,12 @@ All actions route through `ControllerRegistry` (`src/controllers/controller_regi
 | # | Controller ID | File | Key Actions |
 |---|---|---|---|
 | 1 | `gpu` | `gpu_routing_ctrl.cpp` | `set_gpu_pref`, `scan_game_dir`, `list_gpu_prefs` |
-| 2 | `local_ai` | `local_ai_ctrl.cpp` | `start_profile`, `stop_ai`, `status`, `list_profiles` |
-| 3 | `memory` | `memory_ctrl.cpp` | `trim_process`, `trim_background_apps`, `purge_standby` |
+| 2 | `local_ai` | `local_ai_ctrl.cpp` | `start_profile`, `stop_ai` (managed only by default; `force_all: true` requires `origin == "user"`), `status`, `list_profiles` |
+| 3 | `memory` | `memory_ctrl.cpp` | `trim_process`, `trim_background_apps` (skips `is_local_ai_process`), `purge_standby` |
 | 4 | `power` | `power_ctrl.cpp` | `set_plan`, `set_transparency` |
 | 5 | `service` | `service_ctrl.cpp` | `start_service`, `stop_service`, `query_services` (allowlisted only) |
-| 6 | `bg_apps` | `background_ctrl.cpp` | `set_eco_qos`, `pause_bg_group`, `restore_bg_group`, `set_bg_policy`, `list_startup_apps`, `toggle_startup_app`, `kill_process` |
-| 7 | `thermal` | `thermal_ctrl.cpp` | `check_thermal`, `thermal_protect` |
+| 6 | `bg_apps` | `background_ctrl.cpp` | `set_eco_qos`, `pause_bg_group` (skips `is_local_ai_process`), `restore_bg_group`, `set_bg_policy`, `list_startup_apps`, `toggle_startup_app`, `kill_process` |
+| 7 | `thermal` | `thermal_ctrl.cpp` | `check_thermal`, `thermal_protect` (calls `stop_managed_local_ai` only, never global kills) |
 | 8 | `storage` | `storage_ctrl.cpp` | `delete_paths` (`origin == "user"` only, Recycle Bin default / confirmed Permanent Delete), `open_in_explorer` |
 
 ---
@@ -143,15 +143,15 @@ All actions route through `ControllerRegistry` (`src/controllers/controller_regi
 
 ### Immutable Protections
 1. **Process & Anti-Cheat Deny-Lists:** System critical binaries and Anti-Cheat engines (`vgc.exe`, `vgtray.exe`, `EasyAntiCheat.exe`, `EasyAntiCheat_EOS.exe`, `BEService.exe`, `SGuard64.exe`, `SGuardSvc64.exe`, prefix `ACE-Guard*`) can never be killed, trimmed, or mutated.
-2. **Foreground & `user_pinned` Protection:** The active foreground app and any app marked `user_pinned` are exempt from automated changes.
-3. **`ManualPause` Mode:** Halts automated interventions while keeping telemetry and manual user controls available.
+2. **Foreground, `user_pinned`, Classifier & Local AI Working-Set Protection:** The active foreground app and any app marked `user_pinned` are exempt from automated changes. `SafetyGuard::is_protected_process(..., for_kill=false)` protects Local AI processes (`llama-server.exe`, `litellm.exe`, `ollama.exe`, `ollama_llama_server.exe`, and managed profile PIDs) and the internal classifier PID (`is_internal_classifier_pid`) from `EmptyWorkingSet()` and EcoQoS so LLM/MoE weights remain resident in RAM. `evaluate_tier` validates targets with strict all-digit `parse_strict_pid`, rejects malformed non-`.exe` `kill_process` strings, and unconditionally blocks non-user `bg_apps/kill_process` on Local AI, the internal classifier, and `user_pinned` apps.
+3. **`ManualPause` & `AiCoding` Modes:** `ManualPause` halts all automated interventions while keeping telemetry and manual user controls available. `OperatingMode::AiCoding` (`AI Work`) blocks automatic `SELF_SHED` kills for RAM/GPU/game while still trimming non-AI background apps and issuing tray warnings; opt-in `thermal_auto_stop_ai` remains handled separately by `thermal_protect` for managed AI only.
 4. **Storage Path Deny-List (`is_path_safe_to_delete`):** Canonicalizes paths (`GetFullPathNameW`), dynamically resolves `%WINDIR%` / `%SystemDrive%`, and rejects empty strings, drive roots (`C:\`, `D:\`), UNC/device paths, `..` traversal, and symlinks/reparse points (`FILE_ATTRIBUTE_REPARSE_POINT`). Blocks:
    - System & app install directories: `%WINDIR%` (except inside `%WINDIR%\Temp`), `Program Files`, `Program Files (x86)`, `ProgramData`, `Recovery`, `Boot`, `MSOCache`, `PerfLogs`, `$Recycle.Bin`, `System Volume Information`, `%LOCALAPPDATA%\Programs`, `%LOCALAPPDATA%\Packages`, `%LOCALAPPDATA%\Microsoft\WindowsApps`.
    - Security & credential stores: `%APPDATA%\Microsoft\Protect` (DPAPI keys), `%APPDATA%\Microsoft\Credentials`, `%LOCALAPPDATA%\Microsoft\Credentials`, `%LOCALAPPDATA%\Microsoft\Vault`, `%APPDATA%\Microsoft\Windows\Start Menu`, `.ssh`, `.gnupg`, `.aws`, `.git`, `.kube`, `.docker`, and `.env` files.
    - Top-level personal roots (blocks deleting the root itself while allowing specific inner files): `%USERPROFILE%`, `Desktop`, `Documents`, `Downloads`, `Pictures`, `Videos`, `Music`, `AppData`, `AppData\Local`, `AppData\Roaming`, `OneDrive`.
    - System/VM files & active binaries: `hiberfil.sys`, `pagefile.sys`, `swapfile.sys`, `bootmgr`, `ntuser.dat*`, `usrclass.dat*`, `desktop.ini`, virtual disk images (`.vhdx`, `.vhd`, `.vmdk`, `.vdi`), system binaries in OS paths, Control Local's own folder, running `.exe` binaries (checked via `CreateToolhelp32Snapshot` when target ends in `.exe`), and `user_pinned` app paths.
 5. **User-Only Deletion Gate:** `storage/delete_paths` is unconditionally `Blocked` if `origin != "user"`. Permanent deletion additionally requires `permanent == true && confirm_permanent == true`.
-6. **Audit & Rollback:** Every action is appended to `logs/audit.jsonl` with timestamp, origin, tier, reason, result, and optional `rollback_token`.
+6. **Audit & Rollback:** Every action is appended to `logs/audit.jsonl` (serialized via a dedicated `audit_io_mtx_`) with timestamp, origin, tier, reason, result, and optional `rollback_token`.
 
 ---
 
@@ -162,13 +162,13 @@ All actions route through `ControllerRegistry` (`src/controllers/controller_regi
 - **4 Output Classes:** `IDLE_NOOP`, `RULE_ACTION`, `WAKE_AI_CLASSIFY`, `SELF_SHED`.
 - **16 Input Features (`f0..f15`):**
   - `f0` `cpu_pct`, `f1` `ram_used_pct`, `f2` `ram_free_gb`, `f3` `ram_delta_30s_gb`
-  - `f4` `rtx_vram_used_mb`, `f5` `rtx_vram_free_mb`, `f6` `rtx_gpu_util_pct`, `f7` `rtx_temp_c`
-  - `f8` `is_fullscreen`, `f9` `fg_app_class`, `f10` `unknown_heavy_count`, `f11` `ai_running`
-  - `f12` `ai_idle_mins`, `f13` `on_battery`, `f14` `bg_heavy_ram_gb`, `f15` `manual_pause_mode`
-- **Configuration Override Pattern:** `load_rules_config()` reads gitignored `config/rules.local.json` if present (falling back to tracked template `config/rules.json`), and `save_rules_config()` writes atomically to `config/rules.local.json`. First-run auto-calibration executes once when `auto_calibrated == false`.
-- **Hardware-Adaptive Retraining:** `tools/train_gatekeeper.py` auto-detects host physical RAM and VRAM (with optional `--ram-gb <float>` and `--vram-mb <float>` CLI overrides) to scale oracle policy boundaries and the 17-case Safety Regression Suite dynamically, storing `calibrated_ram_gb` / `calibrated_vram_mb` metadata inside `config/gatekeeper_model.json`.
-- **Telemetry Logging:** 5 MB rotating CSV; user-confirmed corrections are written as Gold Labels (`weight = 5.0`).
-- **Safety Regression Suite:** `tests/test_safety_guard.cpp` verifies core SafetyGuard invariants across 17 regression scenarios.
+  - `f4` `rtx_vram_used_mb`, `f5` `rtx_vram_free_mb`, `f6` effective non-AI contending `rtx_gpu_util_pct` (`0.0` when `ai_running && !non_ai_gpu_contending`), `f7` `rtx_temp_c`
+  - `f8` `is_fullscreen`, `f9` `fg_app_class`, `f10` `unknown_heavy_count` (excludes `is_local_ai_process`), `f11` `ai_running`
+  - `f12` `ai_idle_mins` (managed PIDs only), `f13` `on_battery`, `f14` `bg_heavy_ram_gb` (excludes `is_local_ai_process`), `f15` `manual_pause_mode`
+- **Configuration Override Pattern:** `load_rules_config()` reads gitignored `config/rules.local.json` if present (falling back to tracked template `config/rules.json`), and `save_rules_config()` writes atomically to `config/rules.local.json`. The tracked `config/rules.json` remains hardware-generic (`ram_is_flex_dual: false`, `ram_dual_channel_limit_gb: 0.0`, `ai_emergency_ram_free_gb: 0.8`, `ai_emergency_ram_sustain_sec: 5`); per-machine overrides such as Flex Dual RAM limits belong exclusively in gitignored `config/rules.local.json`. First-run auto-calibration executes once when `auto_calibrated == false`.
+- **Hardware-Adaptive Retraining:** `tools/train_gatekeeper.py` auto-detects host physical RAM and VRAM (with optional `--ram-gb <float>` and `--vram-mb <float>` CLI overrides) to scale oracle policy boundaries (`RAM_WARN_FREE_GB = 0.30 * ram`, `RAM_CRIT_FREE_GB = min(clamp(0.08 * ram, 1.2, 2.5), max(1.0, 0.12 * ram - 0.5))`, `AI_EMERGENCY_RAM_FREE_GB = 0.8`) and the **24-case Safety Regression Suite** dynamically (including `gpu_contending_with_ai_shed`, `ai_infer_heavy_ram_no_shed`, `ai_infer_ram_pressure_with_bg_rule`, `ai_emergency_oom_shed`, `high_free_ram_bg_apps_idle`, `mid_free_ram_above_warn_idle`, `ai_high_free_ram_bg_idle`, and `non_fs_high_gpu_no_ai_idle`). `oracle_label()` never emits `RULE_ACTION` for RAM/background pressure when `ram_free >= RAM_WARN_FREE_GB`. Both numpy and `--pure-python` backends must pass 24/24. Metadata (`calibrated_ram_gb` / `calibrated_vram_mb`) is stored inside `config/gatekeeper_model.json`.
+- **Telemetry Logging:** 5 MB rotating CSV (`data/telemetry.csv`), restricted strictly to `OperatingMode::Auto` so manual/gaming/AI Work sessions do not poison retraining data. High-confidence Gold Labels (`weight = 5.0`) are written strictly on valid `reject_proposal` and rollback of `tiny_ml`/`spark_ai` actions (never on `set_mode` or `approve_proposal`).
+- **Safety Regression Suite:** `tests/test_safety_guard.cpp` verifies core SafetyGuard and Local AI protection invariants (`for_kill=false` and `is_local_ai_process`).
 
 ---
 
@@ -176,7 +176,8 @@ All actions route through `ControllerRegistry` (`src/controllers/controller_regi
 
 `AiBridge` (`src/daemon/ai_bridge.hpp`) spawns the configured local `llama-server.exe` only when explicitly needed:
 
-- **Process Containment:** Launched inside a Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Once the single classification/advice request finishes (or on error/timeout/cancel), the server is terminated immediately -> **0 MiB retained VRAM**.
+- **Pre-Flight Checks & Strict Readiness:** Before spawning `llama-server.exe`, `AiBridge` skips launch if Local AI is already active, free VRAM is `< 1500 MB` (including in `analyze_storage_candidates`), or `127.0.0.1:<port>` is already bound/excluded (Winsock bind probe checking `WSAEADDRINUSE` and `WSAEACCES`). During startup, `wait_server_ready()` exits immediately if the child process handle terminates early and parses `/health` strictly as JSON requiring `status == "ok"`. While `ai_bridge->is_busy()`, the daemon masks `f6 = 0.0`, gates `gpu_high_since_ms`/`ml_shed_raw` on `!ai_gpu_active || non_ai_gpu_contending`, and skips passive `data/telemetry.csv` logging.
+- **Process Containment & Classifier PID Protection:** Launched inside a Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, with strict error checks on `AssignProcessToJobObject` and `ResumeThread`. `JobGuard` registers the classifier PID (port `8089`) via `register_internal_classifier_pid(pi.dwProcessId)` (queried via `is_internal_classifier_pid(pid)`) and clears it to `0` after termination completes, ensuring `stop_ai` (even with `force_all: true`) and `SafetyGuard` never kill or trim the internal classifier. Once the single classification/advice request finishes (or on error/timeout/cancel), the server is terminated immediately -> **0 MiB retained VRAM**.
 - **Strict GBNF Grammars:**
   - `config/tool_grammar.gbnf`: constrains process classification and action proposals.
   - `config/storage_grammar.gbnf`: constrains storage advice to `{"items": [{"id", "risk": "safe"|"review"|"keep", "reason_short", "confidence"}]}`.
@@ -274,3 +275,45 @@ Inside the `Cài đặt` tab (`src/ui/panels/panel_rules_ml.cpp`), Control Local
   - `settings_advanced.cpp` (`advanced`: `Nâng cao`)
 - **Direct deep-linking:** `src/ui/main_ui.cpp` supports `--tab=osd` / `--tab=fps` / `--section=<id>` on launch and sends `kMsgSwitchTab` (`WM_APP + 11`) when a Dashboard instance is already open (used by the tray item `Mở Cài đặt Gaming OSD (Kiểu MSI)...`).
 - **Build wiring:** `CMakeLists.txt` auto-globs `src/ui/settings/*.cpp` via `UI_SETTINGS_SOURCES`.
+
+---
+
+## 10. Local AI Isolation & Contention-Aware SELF_SHED (v1.5.1)
+
+Version v1.5.1 hardens Local AI lifecycle management, anti-PID-reuse verification, WDDM per-PID VRAM telemetry, and daemon state reliability so heavy inference workloads are never killed or throttled erroneously.
+
+### Managed Job-Object Tracking vs External AI
+`src/controllers/controller_registry.hpp` and `src/controllers/local_ai_ctrl.cpp` export:
+- `is_local_ai_process(pid, exe_or_name)`: true for any managed PID or known Local AI binary (`llama-server.exe`, `litellm.exe`, `ollama.exe`, `ollama_llama_server.exe`, or configured `stop_processes`). Uses a lock-free built-in basename fast-path plus a 250ms TTL cache (`g_live_managed_cache` / `g_live_cache_ms`, invalidated on launch/stop) to avoid repeated `QueryInformationJobObject`/`OpenProcess` syscalls.
+- `is_managed_ai_pid(pid)` / `is_managed_ai_running(out_active_model)` / `is_external_ai_running()`.
+- `is_internal_classifier_pid(pid)`: protects the internal port-`8089` classifier from all `stop_ai`, `kill_process`, and working-set/EcoQoS paths.
+- `stop_managed_local_ai(out_summary)`: stops only PIDs inside the managed Windows Job Object / `g_managed_pids`, returns honest success status (propagated by `thermal_protect`), and closes/resets `g_ai_job = nullptr` after `TerminateJobObject` completes with zero survivors so the next `start_profile` creates a pristine handle.
+- `register_internal_classifier_pid(pid)` and `update_configured_ai_stop_names(names)` (kept in sync on `ai_profiles` load/save, filtering forbidden system/self/shell/anti-cheat names).
+
+Lifecycle hardening in `local_ai_ctrl.cpp` and `background_ctrl.cpp`:
+- **Serialization & Anti-PID-Reuse:** `g_lifecycle_mtx -> g_ai_mtx` serializes `start_profile`, `stop_ai`, and `stop_managed_local_ai`. `g_managed_pids` tracks `{pid, creation_time}` (`FILETIME`) via `win::query_process_creation_time()` / `win::is_same_process_instance()`; `pause_bg_group` and `kill_process` verify creation time before closing or terminating.
+- **Job & Shell Hardening:** `AssignProcessToJobObject` and `ResumeThread` results are checked strictly (terminate + erase on failure). Script launchers invoke explicit `System32` paths for `cmd.exe` and `WindowsPowerShell\v1.0\powershell.exe`.
+- **Managed/External Isolation & `force_all`:** `stop_ai` respects `force_all: true` **only** when `req.origin == "user"` (and the Dashboard displays a confirmation modal `Xác nhận dừng tất cả AI`). Forbidden stop names (system deny-list, self, shells/interpreters, anti-cheat) are filtered in `update_configured_ai_stop_names`, `start_profile`, `collect_all_stop_procs`, and `stop_ai(force_all)`. `stop_ai` returns `ok = managed_ok && (force_survivors == 0)`.
+- **Safe `clean_dirs`:** runs only after confirming `!is_local_ai_running(nullptr)`, gates every root through `SafetyGuard::is_path_safe_to_delete`, rejects `FILE_ATTRIBUTE_REPARSE_POINT` on roots and children (no symlink/junction traversal), resets `std::error_code` per entry, and collects only active enabled profiles.
+- `get_local_ai_idle_mins()` measures CPU time strictly for managed AI PIDs and returns `0.0` when none are running.
+- **UI ID Hygiene & VRAM Display:** `slugify_id()` in `panel_hardware_ai.cpp` checks both `profiles` and `extensions` and appends `-2`, `-3`, ... on collision. Inactive status shows `ĐÃ TẮT` (plus non-AI dGPU usage when `>= 100 MB`) and active status breaks down `ai_vram_mb` / `non_ai_vram_mb` / `rtx_vram_used_mb`.
+
+### Non-AI GPU/VRAM Contention & Two-Stage AI OOM Guard
+`src/daemon/main_daemon.cpp` publishes fresh `telemetry` and `top_processes` under `state_mtx` before rule/trim/EcoQoS/thermal/shed dispatch, tracks `self_shed_active` as `std::atomic<bool>`, and splits per-PID VRAM (NVML with WDDM PDH fallback) into:
+- `ai_vram_mb`: sum of VRAM held by `is_local_ai_process()` PIDs.
+- `non_ai_vram_mb`: total VRAM held by non-AI, non-shell processes (telemetry).
+- `max_contending_vram_mb` / `fg_non_ai_vram_mb`: excludes `browser`/`coding` categories and common browser/IDE/chat executables (`chrome.exe`, `msedge.exe`, `brave.exe`, `firefox.exe`, `opera.exe`, `vivaldi.exe`, `code.exe`, `cursor.exe`, `antigravity.exe`, `discord.exe`, `telegram.exe`, `zalo.exe`, `slack.exe`, `teams.exe`, `ms-teams.exe`) so idle desktop tabs never falsely trigger contention.
+- `non_ai_gpu_contending`: `in_game || (is_fullscreen && fg_app_class == 1) || (fg_app_class == 2 && fg_non_ai_vram_mb >= 512.0) || (max_contending_vram_mb >= 768.0)`.
+
+`SELF_SHED` triggers in `main_daemon.cpp`:
+- **Two-stage AI OOM guard (wall-clock):** While `ai_running && ram_free_gb < rules.ai_emergency_ram_free_gb` (default `0.8 GB`), the daemon trims non-AI background apps (30s debounce) and sends a tray warning (60s debounce) before escalating. `ram_shed` uses wall-clock `ai_oom_since_ms` and fires only after `(now - ai_oom_since_ms) >= max(1, rules.ai_emergency_ram_sustain_sec) * 1000LL` (default `5s`). `clamp_rules_bounds` enforces `[0.4, 2.0]` GB and `[2, 30]` s matching UI sliders, monotonic `self_shed_ram_free_gb` (`< ram_total - ram_critical_gb` for `>= 12 GB` RAM; `<=` at the `8 GB` cap of `1.0`), and `poll_interval_normal_ms >= 250`.
+- **`gpu_sustained` (wall-clock):** uses wall-clock `gpu_high_since_ms` and counts only when `rtx_gpu_util_pct > self_shed_gpu_util_pct && (!ai_running || non_ai_gpu_contending)`.
+- **`ml_shed` (3s sustain gate):** requires `predicted_class == SelfShed && probabilities[3] >= 0.80 && (!ai_running || non_ai_gpu_contending || ram_shed)` sustained for `3s` (`ml_shed_since_ms`). Automatic `WAKE_AI_CLASSIFY` is gated by `!snap.ai_running`.
+- **`ManualPause` and `AiCoding` immunity:** blocks automatic RAM/GPU/game `SELF_SHED` and resets sustain timers (`thermal_high_since_ms` reset in `ManualPause`). Opt-in `thermal_auto_stop_ai` still runs via `thermal_protect` for `ai_managed_running` only.
+- Inside `SELF_SHED`, `stop_ai` is submitted only when `ai_managed_running == true`.
+
+### Working-Set, EcoQoS & Telemetry Hygiene
+- `SafetyGuard::is_protected_process(..., for_kill=false)`, `MemoryController::trim_background_apps`, `BackgroundController::pause_bg_group`, and the daemon `eco_trim` loop skip all `is_local_ai_process()` entries.
+- `unknown_heavy_count` and `bg_heavy_ram_gb` exclude all `is_local_ai_process()` entries.
+- `TinyGatekeeper::extract_features()` masks `f6 = 0.0` when `ai_running && !non_ai_gpu_contending`.
+- Passive `data/telemetry.csv` logging runs only in `OperatingMode::Auto`.

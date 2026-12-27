@@ -38,6 +38,53 @@ namespace {
 
 using namespace cl;
 
+std::vector<std::string> collect_configured_ai_stop_names(const AiProfilesConfig& ai_cfg) {
+    std::vector<std::string> names;
+    for (const auto& p : ai_cfg.profiles) {
+        for (const auto& n : p.stop_processes) {
+            if (!n.empty()) names.push_back(n);
+        }
+    }
+    for (const auto& e : ai_cfg.extensions) {
+        for (const auto& n : e.stop_processes) {
+            if (!n.empty()) names.push_back(n);
+        }
+    }
+    return names;
+}
+
+bool is_shell_or_self_proc(std::string_view exe_or_name) {
+    if (exe_or_name.empty()) return false;
+    const std::string base = win::basename_lower(exe_or_name);
+    return base == "dwm.exe" || base == "explorer.exe" || base == "csrss.exe" ||
+           base == "controllocal.exe" || base == "searchhost.exe" ||
+           base == "shellexperiencehost.exe" || base == "startmenuexperiencehost.exe";
+}
+
+void merge_json_non_null(nlohmann::json& dst, const nlohmann::json& src) {
+    if (!dst.is_object() || !src.is_object()) return;
+    for (auto it = src.begin(); it != src.end(); ++it) {
+        if (it.value().is_null()) continue;
+        auto dit = dst.find(it.key());
+        if (dit != dst.end() && dit->is_object() && it.value().is_object()) {
+            merge_json_non_null(*dit, it.value());
+        } else {
+            dst[it.key()] = it.value();
+        }
+    }
+}
+
+bool is_non_contending_desktop_app(std::string_view exe_or_name, std::string_view category) {
+    if (category == "browser" || category == "coding") return true;
+    if (exe_or_name.empty()) return false;
+    const std::string base = win::basename_lower(exe_or_name);
+    return base == "chrome.exe" || base == "msedge.exe" || base == "brave.exe" ||
+           base == "firefox.exe" || base == "opera.exe" || base == "vivaldi.exe" ||
+           base == "code.exe" || base == "cursor.exe" || base == "antigravity.exe" ||
+           base == "discord.exe" || base == "telegram.exe" || base == "zalo.exe" ||
+           base == "slack.exe" || base == "teams.exe" || base == "ms-teams.exe";
+}
+
 // Strict lock order: state_mtx -> profiles_mtx -> safety_mtx
 // Never hold any lock across WinHTTP, IPC, process spawn, or disk flushes.
 struct DaemonApp {
@@ -88,12 +135,15 @@ struct DaemonApp {
     std::condition_variable bg_jobs_cv;
     size_t active_bg_jobs = 0;
 
-    // Hysteresis tracking (worker thread only)
+    // Hysteresis tracking (worker thread only; self_shed_active is atomic for IPC/tray readers)
     int64_t gpu_high_since_ms = 0;
     int64_t thermal_high_since_ms = 0;
     int64_t shed_clear_since_ms = 0;
-    bool self_shed_active = false;
+    int64_t ml_shed_since_ms = 0;
+    std::atomic<bool> self_shed_active{false};
     int64_t last_auto_trim_ms = 0;
+    int64_t last_ai_oom_warn_ms = 0;
+    int64_t ai_oom_since_ms = 0;
     int64_t last_thermal_alert_ms = 0;
     int64_t last_profile_save_ms = 0;
     int64_t last_proc_poll_ms = 0;
@@ -139,6 +189,7 @@ struct DaemonApp {
     bool init() {
         cfg.root = win::project_root();
         cfg = load_config_bundle(cfg.root);
+        update_configured_ai_stop_names(collect_configured_ai_stop_names(cfg.ai_profiles));
         model_path = cfg.root / "config" / "gatekeeper_model.json";
         csv_path = cfg.root / "data" / "telemetry.csv";
         profiles_path = cfg.root / "data" / "app_profiles.json";
@@ -650,7 +701,7 @@ struct DaemonApp {
             hs.telemetry.fps.needs_etw_permission = fps_etw.needs_permission();
             hs.telemetry.fps.game_detected = last_game_detected;
             hs.mode = active_mode;
-            hs.self_shed = self_shed_active;
+            hs.self_shed = self_shed_active.load();
             hs.bg_paused = bg_group_paused;
             hs.auto_hide_fullscreen = cfg.rules.hud_auto_hide_fullscreen;
             hs.ram_warn_gb = cfg.rules.ram_warn_gb;
@@ -672,19 +723,11 @@ struct DaemonApp {
     }
 
     void set_mode(OperatingMode m) {
-        TelemetrySnapshot snap;
         {
             std::lock_guard<std::mutex> lk(state_mtx);
             active_mode = m;
-            snap = telemetry;
         }
         push_hud_state_now();
-        // Log Gold Label (5.0x) on user mode switch
-        auto feats = TinyGatekeeper::extract_features(snap, m);
-        MlClass label = (m == OperatingMode::Gaming) ? MlClass::SelfShed
-                      : (m == OperatingMode::Eco) ? MlClass::RuleAction
-                      : MlClass::IdleNoop;
-        TinyGatekeeper::log_telemetry_sample(csv_path, feats, label, 5.0);
 
         if (m == OperatingMode::Gaming) {
             submit_action({"local_ai", "stop_ai", "", nlohmann::json::object(), "user", "Gaming mode"});
@@ -909,32 +952,51 @@ struct DaemonApp {
                 mode = active_mode;
             }
             auto res = safety->approve_proposal(pid, registry, mode, snap.fg_pid, snap.fg_exe_path);
-            if (res.ok) {
-                auto feats = TinyGatekeeper::extract_features(snap, mode);
-                TinyGatekeeper::log_telemetry_sample(csv_path, feats, MlClass::WakeAiClassify, 5.0);
-            }
             return ok_resp(res);
         }
 
         if (cmd == "reject_proposal") {
             std::string pid = json_param(payload, "proposal_id", "");
             bool ok = safety->reject_proposal(pid);
-            TelemetrySnapshot snap;
-            OperatingMode mode;
-            {
-                std::lock_guard<std::mutex> lk(state_mtx);
-                snap = telemetry;
-                mode = active_mode;
+            if (ok) {
+                TelemetrySnapshot snap;
+                OperatingMode mode;
+                {
+                    std::lock_guard<std::mutex> lk(state_mtx);
+                    snap = telemetry;
+                    mode = active_mode;
+                }
+                auto feats = TinyGatekeeper::extract_features(snap, mode);
+                TinyGatekeeper::log_telemetry_sample(csv_path, feats, MlClass::IdleNoop, 5.0);
             }
-            auto feats = TinyGatekeeper::extract_features(snap, mode);
-            TinyGatekeeper::log_telemetry_sample(csv_path, feats, MlClass::IdleNoop, 5.0);
             return ok_resp({{"ok", ok}});
         }
 
         if (cmd == "rollback_action") {
             std::string aid = json_param(payload, "audit_id", "");
             std::string tok = json_param(payload, "rollback_token", "");
-            return ok_resp(safety->rollback_action(aid, tok, registry));
+            bool was_ml_origin = false;
+            if (!aid.empty() || !tok.empty()) {
+                for (const auto& ae : safety->recent_audit(200)) {
+                    if ((!aid.empty() && ae.id == aid) || (!tok.empty() && ae.rollback_token == tok)) {
+                        was_ml_origin = (ae.origin == "tiny_ml" || ae.origin == "spark_ai");
+                        break;
+                    }
+                }
+            }
+            auto res = safety->rollback_action(aid, tok, registry);
+            if (res.ok && was_ml_origin) {
+                TelemetrySnapshot snap;
+                OperatingMode mode;
+                {
+                    std::lock_guard<std::mutex> lk(state_mtx);
+                    snap = telemetry;
+                    mode = active_mode;
+                }
+                auto feats = TinyGatekeeper::extract_features(snap, mode);
+                TinyGatekeeper::log_telemetry_sample(csv_path, feats, MlClass::IdleNoop, 5.0);
+            }
+            return ok_resp(res);
         }
 
         if (cmd == "pin_app") {
@@ -1006,8 +1068,20 @@ struct DaemonApp {
                 std::lock_guard<std::mutex> lk(state_mtx);
                 cur = cfg.rules;
             }
-            RulesConfig rules = payload.get<RulesConfig>();
+            nlohmann::json merged = cur;
+            if (payload.is_object()) {
+                merge_json_non_null(merged, payload);
+            }
+            RulesConfig rules = merged.get<RulesConfig>();
             rules.auto_calibrated = true;
+            rules.ai_emergency_ram_free_gb = std::clamp(rules.ai_emergency_ram_free_gb, 0.4, 2.0);
+            rules.ai_emergency_ram_sustain_sec = std::clamp(rules.ai_emergency_ram_sustain_sec, 2, 30);
+            rules.poll_interval_normal_ms = std::clamp(rules.poll_interval_normal_ms, 250, 10000);
+            rules.poll_interval_shed_ms = std::clamp(rules.poll_interval_shed_ms, 1000, 30000);
+            rules.self_shed_gpu_sustain_sec = std::clamp(rules.self_shed_gpu_sustain_sec, 1, 60);
+            rules.self_shed_hysteresis_sec = std::clamp(rules.self_shed_hysteresis_sec, 3, 120);
+            rules.thermal_sustain_sec = std::clamp(rules.thermal_sustain_sec, 2, 60);
+            rules.proposal_timeout_sec = std::clamp(rules.proposal_timeout_sec, 10, 600);
             // Preserve daemon-owned HUD dock geometry and onboarding state
             rules.hud_dock_edge = cur.hud_dock_edge;
             rules.hud_pos_x = cur.hud_pos_x;
@@ -1082,7 +1156,16 @@ struct DaemonApp {
         }
 
         if (cmd == "save_ai_profiles") {
-            AiProfilesConfig updated = payload.get<AiProfilesConfig>();
+            AiProfilesConfig cur_ai;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                cur_ai = cfg.ai_profiles;
+            }
+            nlohmann::json merged = cur_ai;
+            if (payload.is_object()) {
+                merge_json_non_null(merged, payload);
+            }
+            AiProfilesConfig updated = merged.get<AiProfilesConfig>();
             if (!save_ai_profiles_config(cfg.root, updated)) {
                 return err_resp("Failed to save config/ai_profiles.local.json");
             }
@@ -1090,6 +1173,7 @@ struct DaemonApp {
                 std::lock_guard<std::mutex> lk(state_mtx);
                 cfg.ai_profiles = updated;
             }
+            update_configured_ai_stop_names(collect_configured_ai_stop_names(updated));
             return ok_resp({{"ai_profiles", updated}});
         }
 
@@ -1154,18 +1238,20 @@ struct DaemonApp {
             }
             AiProfilesConfig ai_cfg;
             std::string s_rules, s_grammar;
+            TelemetrySnapshot snap_copy;
             {
                 std::lock_guard<std::mutex> lk(state_mtx);
                 ai_cfg = cfg.ai_profiles;
                 s_rules = cfg.storage_ai_rules_md;
                 s_grammar = cfg.storage_grammar_gbnf;
+                snap_copy = telemetry;
             }
             auto cands = st.candidates;
             storage_scanner.set_ai_busy(true);
-            spawn_bg_job([this, cands = std::move(cands), ai_cfg, s_rules, s_grammar]() {
+            spawn_bg_job([this, cands = std::move(cands), ai_cfg, s_rules, s_grammar, snap_copy]() {
                 std::vector<StorageAiAdvice> advice;
                 std::string msg;
-                bool ok = ai_bridge->analyze_storage_candidates(cands, ai_cfg, s_rules, s_grammar, advice, msg);
+                bool ok = ai_bridge->analyze_storage_candidates(cands, ai_cfg, s_rules, s_grammar, advice, msg, &snap_copy);
                 if (ok && !advice.empty()) {
                     storage_scanner.apply_ai_advice(advice);
                 }
@@ -1233,10 +1319,17 @@ struct DaemonApp {
         }
 
         if (cmd == "update_osd_config") {
-            OsdConfig osd;
-            if (payload.is_object()) {
-                try { osd = payload.get<OsdConfig>(); } catch (...) {}
+            OsdConfig cur_osd;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                cur_osd = cfg.rules.osd;
             }
+            nlohmann::json merged = cur_osd;
+            if (payload.is_object()) {
+                merge_json_non_null(merged, payload);
+            }
+            OsdConfig osd = cur_osd;
+            try { osd = merged.get<OsdConfig>(); } catch (...) {}
             apply_osd_config(osd);
             RulesConfig cur_rules;
             {
@@ -1327,8 +1420,16 @@ struct DaemonApp {
             }
 
             std::string active_ai_model;
-            snap.ai_running = is_local_ai_running(&active_ai_model);
-            snap.ai_active_model = active_ai_model;
+            snap.ai_managed_running = is_managed_ai_running(&active_ai_model);
+            snap.ai_external_running = is_external_ai_running();
+            snap.ai_running = snap.ai_managed_running || snap.ai_external_running;
+            if (snap.ai_managed_running) {
+                snap.ai_active_model = active_ai_model.empty() ? "managed" : active_ai_model;
+            } else if (snap.ai_external_running) {
+                snap.ai_active_model = "external";
+            } else {
+                snap.ai_active_model.clear();
+            }
             snap.ai_idle_mins = get_local_ai_idle_mins();
 
             if (!snap.fg_exe_path.empty()) {
@@ -1397,7 +1498,7 @@ struct DaemonApp {
             fps_snap.game_detected = in_game;
             snap.fps = std::move(fps_snap);
 
-            int proc_interval = self_shed_active ? rules.poll_interval_shed_ms : (ui_active ? 2000 : 5000);
+            int proc_interval = self_shed_active.load() ? rules.poll_interval_shed_ms : (ui_active ? 2000 : 5000);
             if (last_proc_poll_ms == 0 || (now - last_proc_poll_ms) >= proc_interval) {
                 last_proc_poll_ms = now;
                 cached_procs = wt.poll_processes(snap, pid_vram, 100);
@@ -1417,21 +1518,69 @@ struct DaemonApp {
                 profiler->observe_processes(cached_procs, snap, elapsed_mins);
             }
 
+            // Attribute NVML per-PID VRAM between Local AI and contending non-AI apps.
+            double ai_vram_mb = 0.0;
+            double non_ai_vram_mb = 0.0;
+            double max_contending_vram_mb = 0.0;
+            double fg_non_ai_vram_mb = 0.0;
+            std::unordered_map<uint32_t, std::string> proc_exe_map;
+            std::unordered_map<uint32_t, std::string> proc_cat_map;
+            proc_exe_map.reserve(cached_procs.size());
+            proc_cat_map.reserve(cached_procs.size());
+            for (const auto& p : cached_procs) {
+                proc_exe_map.emplace(p.pid, !p.exe_path.empty() ? p.exe_path : p.name);
+                proc_cat_map.emplace(p.pid, p.category);
+            }
+            for (const auto& [vpid, vmb] : pid_vram) {
+                if (vpid <= 4 || vmb <= 0.0) continue;
+                std::string exe_ref;
+                if (auto it = proc_exe_map.find(vpid); it != proc_exe_map.end()) {
+                    exe_ref = it->second;
+                } else {
+                    win::query_process_image_path(vpid, exe_ref);
+                }
+                if (is_local_ai_process(vpid, exe_ref)) {
+                    ai_vram_mb += vmb;
+                } else if (!is_shell_or_self_proc(exe_ref)) {
+                    non_ai_vram_mb += vmb;
+                    std::string cat;
+                    if (auto cit = proc_cat_map.find(vpid); cit != proc_cat_map.end()) {
+                        cat = cit->second;
+                    } else if (!exe_ref.empty()) {
+                        cat = profiler->get_category(exe_ref);
+                    }
+                    if (!is_non_contending_desktop_app(exe_ref, cat)) {
+                        max_contending_vram_mb = std::max(max_contending_vram_mb, vmb);
+                        if (vpid != 0 && vpid == snap.fg_pid) {
+                            fg_non_ai_vram_mb += vmb;
+                        }
+                    }
+                }
+            }
+            snap.ai_vram_mb = ai_vram_mb;
+            snap.non_ai_vram_mb = non_ai_vram_mb;
+            const bool creative_fg_contending = (snap.fg_app_class == 2 && fg_non_ai_vram_mb >= 512.0);
+            const bool heavy_single_3d_contending = (max_contending_vram_mb >= 768.0);
+            snap.non_ai_gpu_contending = in_game ||
+                                         (snap.is_fullscreen && snap.fg_app_class == 1) ||
+                                         creative_fg_contending ||
+                                         heavy_single_3d_contending;
+
             // Aggregate unknown heavy apps and background heavy RAM
             int unk_heavy = 0;
             std::string candidate_unk_exe;
             double bg_heavy_mb = 0.0;
             for (const auto& p : cached_procs) {
-                std::string bname = win::basename_lower(p.name.empty() ? p.exe_path : p.name);
-                bool is_self_or_local_ai = (bname == "llama-server.exe" || bname == "litellm.exe" ||
-                                            bname == "controllocal.exe" ||
-                                            bname == "cl_ui.exe" || bname == "cl_daemon.exe");
-                if (!p.is_system_protected && !p.user_pinned && !is_self_or_local_ai && p.category == "unknown" &&
+                const std::string& p_ref = p.exe_path.empty() ? p.name : p.exe_path;
+                const std::string bname = win::basename_lower(p_ref);
+                const bool is_local_ai = is_local_ai_process(p.pid, p_ref);
+                const bool is_self = (bname == "controllocal.exe" || bname == "cl_ui.exe" || bname == "cl_daemon.exe");
+                if (!p.is_system_protected && !p.user_pinned && !is_local_ai && !is_self && p.category == "unknown" &&
                     (p.ram_mb > 350.0 || p.vram_mb > 250.0)) {
                     ++unk_heavy;
                     if (candidate_unk_exe.empty() && !p.exe_path.empty()) candidate_unk_exe = p.exe_path;
                 }
-                if (!p.is_system_protected && !p.is_foreground && p.category != "game" && p.ram_mb > 150.0) {
+                if (!p.is_system_protected && !is_local_ai && !p.is_foreground && p.category != "game" && p.ram_mb > 150.0) {
                     bg_heavy_mb += p.ram_mb;
                 }
             }
@@ -1442,29 +1591,74 @@ struct DaemonApp {
                 snap.bg_group_paused = bg_group_paused;
             }
 
-            // Run Tiny-ML Gatekeeper
+            // Publish fresh foreground/process state before dispatching any rule or shed actions.
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                telemetry = snap;
+                top_processes = cached_procs;
+            }
+
+            // Reset sustain timers in paused/AI-coding modes so returning to Auto never fires instantly.
+            if (mode == OperatingMode::ManualPause || mode == OperatingMode::AiCoding) {
+                gpu_high_since_ms = 0;
+                ai_oom_since_ms = 0;
+                ml_shed_since_ms = 0;
+                if (mode == OperatingMode::ManualPause) {
+                    thermal_high_since_ms = 0;
+                }
+            }
+
+            // Run Tiny-ML Gatekeeper (mask our own on-demand Spark classifier GPU burst).
+            const bool spark_busy = ai_bridge->is_busy();
+            const bool ai_gpu_active = snap.ai_running || spark_busy;
             auto feats = TinyGatekeeper::extract_features(snap, mode);
+            if (spark_busy && !snap.non_ai_gpu_contending) {
+                feats[6] = 0.0;
+            }
             MlDecision dec = ml.predict(feats);
-            dec.spark_busy = ai_bridge->is_busy();
+            dec.spark_busy = spark_busy;
+
+            // Pre-shed emergency RAM mitigation while Local AI is active
+            if (mode != OperatingMode::ManualPause && mode != OperatingMode::AiCoding &&
+                snap.ai_running && snap.ram_free_gb < rules.ai_emergency_ram_free_gb) {
+                if (ai_oom_since_ms == 0) ai_oom_since_ms = now;
+                if ((now - last_auto_trim_ms) > 30000) {
+                    last_auto_trim_ms = now;
+                    submit_action({"memory", "trim_background_apps", "", {{"min_mb", rules.bg_trim_min_mb}}, "rule", "AI emergency RAM trim"});
+                }
+                if ((now - last_ai_oom_warn_ms) >= 60000) {
+                    last_ai_oom_warn_ms = now;
+                    tray.show_notification("Control Local RAM Warning",
+                                           "Free RAM is critically low while Local AI is running. Trimmed non-AI background apps.");
+                }
+            } else {
+                ai_oom_since_ms = 0;
+            }
 
             // Hysteresis evaluation for SELF_SHED
-            bool immediate_shed = (snap.is_fullscreen && snap.fg_app_class == 1) ||
-                                  (snap.ram_free_gb < rules.self_shed_ram_free_gb);
-            if (snap.rtx_gpu_util_pct > rules.self_shed_gpu_util_pct) {
+            const bool game_shed = in_game || (snap.is_fullscreen && snap.fg_app_class == 1);
+            const bool ram_shed = snap.ai_running
+                                      ? (ai_oom_since_ms > 0 &&
+                                         (now - ai_oom_since_ms) >= std::max(1, rules.ai_emergency_ram_sustain_sec) * 1000LL)
+                                      : (snap.ram_free_gb < rules.self_shed_ram_free_gb);
+            if (mode != OperatingMode::ManualPause && mode != OperatingMode::AiCoding &&
+                (snap.rtx_gpu_util_pct > rules.self_shed_gpu_util_pct) &&
+                (!ai_gpu_active || snap.non_ai_gpu_contending)) {
                 if (gpu_high_since_ms == 0) gpu_high_since_ms = now;
             } else {
                 gpu_high_since_ms = 0;
             }
-            bool gpu_sustained = gpu_high_since_ms > 0 &&
-                                 (now - gpu_high_since_ms) >= rules.self_shed_gpu_sustain_sec * 1000LL;
+            const bool gpu_sustained = gpu_high_since_ms > 0 &&
+                                       (now - gpu_high_since_ms) >= rules.self_shed_gpu_sustain_sec * 1000LL;
 
-            if (snap.nvml_available && snap.ai_running && snap.rtx_temp_c >= rules.thermal_warn_c) {
+            if (mode != OperatingMode::ManualPause &&
+                snap.nvml_available && snap.ai_running && snap.rtx_temp_c >= rules.thermal_warn_c) {
                 if (thermal_high_since_ms == 0) thermal_high_since_ms = now;
             } else {
                 thermal_high_since_ms = 0;
             }
-            bool thermal_sustained = thermal_high_since_ms > 0 &&
-                                     (now - thermal_high_since_ms) >= rules.thermal_sustain_sec * 1000LL;
+            const bool thermal_sustained = thermal_high_since_ms > 0 &&
+                                           (now - thermal_high_since_ms) >= rules.thermal_sustain_sec * 1000LL;
 
             // Thermal alert fires independently of SELF_SHED (rate-limited every 30s)
             if (mode != OperatingMode::ManualPause && thermal_sustained && (now - last_thermal_alert_ms) >= 30000) {
@@ -1472,20 +1666,30 @@ struct DaemonApp {
                 submit_action({"thermal", "thermal_protect", "", nlohmann::json::object(), "rule", "dGPU thermal threshold sustained"});
             }
 
-            bool thermal_only_no_stop = (snap.nvml_available && snap.ai_running &&
-                                         snap.rtx_temp_c >= rules.thermal_warn_c &&
-                                         !rules.thermal_auto_stop_ai && !immediate_shed && !gpu_sustained);
-            bool ml_shed = (dec.predicted_class == MlClass::SelfShed) && !thermal_only_no_stop;
-            bool trigger_shed = (immediate_shed || gpu_sustained || (thermal_sustained && rules.thermal_auto_stop_ai) || ml_shed)
-                                && (mode != OperatingMode::ManualPause);
+            const bool thermal_only_no_stop = (snap.nvml_available && snap.ai_running &&
+                                               snap.rtx_temp_c >= rules.thermal_warn_c &&
+                                               !rules.thermal_auto_stop_ai && !game_shed && !ram_shed && !gpu_sustained);
+            const bool ml_shed_raw = (mode != OperatingMode::ManualPause && mode != OperatingMode::AiCoding) &&
+                                     (dec.predicted_class == MlClass::SelfShed) &&
+                                     (dec.probabilities[3] >= 0.80) &&
+                                     (!ai_gpu_active || snap.non_ai_gpu_contending || ram_shed) &&
+                                     !thermal_only_no_stop;
+            if (ml_shed_raw) {
+                if (ml_shed_since_ms == 0) ml_shed_since_ms = now;
+            } else {
+                ml_shed_since_ms = 0;
+            }
+            const bool ml_shed = ml_shed_raw && (game_shed || ram_shed || gpu_sustained || (now - ml_shed_since_ms) >= 3000LL);
+            const bool auto_shed_allowed = (mode != OperatingMode::ManualPause && mode != OperatingMode::AiCoding);
+            const bool trigger_shed = auto_shed_allowed &&
+                                      (game_shed || ram_shed || gpu_sustained || (thermal_sustained && rules.thermal_auto_stop_ai) || ml_shed);
             if (trigger_shed) {
                 shed_clear_since_ms = 0;
-                // Always preempt Local AI if running during SELF_SHED (not only on rising edge)
-                if (snap.ai_running) {
+                // Only preempt managed Local AI; never kill external user sessions automatically.
+                if (snap.ai_managed_running) {
                     submit_action({"local_ai", "stop_ai", "", nlohmann::json::object(), "tiny_ml", "SELF_SHED instant preempt"});
                 }
-                if (!self_shed_active) {
-                    self_shed_active = true;
+                if (!self_shed_active.exchange(true)) {
                     // Cancel any active storage scan/search immediately on SELF_SHED
                     storage_scanner.cancel();
                     // Close UI gracefully ONLY if an IPC client connected previously and has been idle > 30s
@@ -1495,22 +1699,23 @@ struct DaemonApp {
                     // Self-trim working set
                     EmptyWorkingSet(GetCurrentProcess());
                 }
-            } else if (self_shed_active) {
+            } else if (self_shed_active.load()) {
                 if (shed_clear_since_ms == 0) shed_clear_since_ms = now;
                 int64_t cooldown_left = rules.self_shed_hysteresis_sec - (now - shed_clear_since_ms) / 1000;
                 dec.self_shed_cooldown_sec = std::max<int64_t>(0, cooldown_left);
                 if (cooldown_left <= 0) {
-                    self_shed_active = false;
+                    self_shed_active.store(false);
                     shed_clear_since_ms = 0;
                 }
             }
-            dec.self_shed_active = self_shed_active;
+            const bool shed_now = self_shed_active.load();
+            dec.self_shed_active = shed_now;
 
             // Rule actions (only when not ManualPause and not self-shedding)
-            if (mode != OperatingMode::ManualPause && !self_shed_active) {
-                if (snap.ai_running && rules.ai_stop_on_battery && snap.on_battery) {
+            if (mode != OperatingMode::ManualPause && !shed_now) {
+                if (snap.ai_managed_running && rules.ai_stop_on_battery && snap.on_battery) {
                     submit_action({"local_ai", "stop_ai", "", nlohmann::json::object(), "rule", "Switched to battery"});
-                } else if (snap.ai_running && snap.ai_idle_mins >= rules.ai_auto_idle_mins) {
+                } else if (snap.ai_managed_running && snap.ai_idle_mins >= rules.ai_auto_idle_mins) {
                     submit_action({"local_ai", "stop_ai", "", nlohmann::json::object(), "rule", "AI idle timeout reached"});
                 }
                 bool ram_rule_trigger = (rules.auto_trim_bg_on_ram_critical && snap.ram_used_gb >= rules.ram_critical_gb) ||
@@ -1519,6 +1724,7 @@ struct DaemonApp {
                     last_auto_trim_ms = now;
                     submit_action({"memory", "trim_background_apps", "", {{"min_mb", rules.bg_trim_min_mb}}, "rule", "RAM/Tiny-ML rule trim"});
                     for (const auto& p : cached_procs) {
+                        if (is_local_ai_process(p.pid, p.exe_path.empty() ? p.name : p.exe_path)) continue;
                         if (p.bg_policy == "eco_trim" && !p.is_system_protected && !p.is_foreground && !p.is_eco_qos && p.ram_mb >= rules.bg_trim_min_mb) {
                             submit_action({"bg_apps", "set_eco_qos", p.exe_path, {{"pid", p.pid}, {"enabled", true}}, "tiny_ml", "EcoQoS for eco_trim app"});
                         }
@@ -1526,6 +1732,7 @@ struct DaemonApp {
                 }
                 // Automatic Spark wake when Tiny-ML says WAKE_AI_CLASSIFY and headroom gates strictly hold
                 if (dec.predicted_class == MlClass::WakeAiClassify &&
+                    !snap.ai_running &&
                     !candidate_unk_exe.empty() &&
                     snap.ram_free_gb > rules.wake_ai_min_ram_free_gb &&
                     snap.rtx_vram_free_mb > rules.wake_ai_min_vram_free_mb &&
@@ -1537,8 +1744,8 @@ struct DaemonApp {
                 }
             }
 
-            // Log state transition samples passively
-            if (dec.predicted_class != last_logged_class) {
+            // Log state transition samples passively only in Auto mode (skip during Spark bursts).
+            if (!spark_busy && mode == OperatingMode::Auto && dec.predicted_class != last_logged_class) {
                 last_logged_class = dec.predicted_class;
                 TinyGatekeeper::log_telemetry_sample(csv_path, feats, dec.predicted_class, 1.0);
             }
@@ -1574,7 +1781,7 @@ struct DaemonApp {
             HudState hs;
             hs.telemetry = snap;
             hs.mode = mode;
-            hs.self_shed = self_shed_active;
+            hs.self_shed = shed_now;
             hs.pending_count = pending_n;
             hs.bg_paused = snap.bg_group_paused;
             hs.hud_visible = tray.is_hud_visible();
@@ -1598,17 +1805,17 @@ struct DaemonApp {
                 EmptyWorkingSet(GetCurrentProcess());
             }
 
-            int sleep_ms = self_shed_active ? rules.poll_interval_shed_ms : rules.poll_interval_normal_ms;
+            int sleep_ms = std::max(250, shed_now ? rules.poll_interval_shed_ms : rules.poll_interval_normal_ms);
             const uint32_t sleep_tracked_pid = game_detector.tracked_game_pid();
             const uint32_t sleep_fg_pid = snap.fg_pid;
-            const bool watch_exit = (self_shed_active && sleep_ms >= 2000) || (sleep_tracked_pid != 0);
+            const bool watch_exit = (shed_now && sleep_ms >= 2000) || (sleep_tracked_pid != 0);
             for (int slept = 0; slept < sleep_ms && !stop_flag.load(); slept += 100) {
                 Sleep(100);
                 if (watch_exit && ((slept + 100) % 1000 == 0)) {
                     if (sleep_tracked_pid != 0 && !win::is_process_running(sleep_tracked_pid)) {
                         break;
                     }
-                    if (self_shed_active) {
+                    if (shed_now) {
                         HWND fgw = GetForegroundWindow();
                         DWORD cur_fg_pid = 0;
                         if (fgw) GetWindowThreadProcessId(fgw, &cur_fg_pid);

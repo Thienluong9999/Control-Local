@@ -45,6 +45,9 @@ bool launch_self_elevated_arg(const std::wstring& args);
 // Safe user-mode process helpers (never use PROCESS_VM_READ/WRITE/ALL_ACCESS)
 std::vector<uint32_t> find_pids_by_name(std::string_view exe_name_ci);
 bool query_process_image_path(uint32_t pid, std::string& out_path);
+bool query_process_creation_time(uint32_t pid, uint64_t& out_ct_100ns);
+bool is_same_process_instance(uint32_t pid, uint64_t expected_ct_100ns);
+bool parse_strict_pid(std::string_view s, uint32_t& out_pid);
 bool is_process_running(uint32_t pid);
 bool terminate_process_fast(uint32_t pid, uint32_t exit_code = 1);
 int kill_processes_by_name_fast(std::string_view exe_name_ci);

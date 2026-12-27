@@ -57,10 +57,13 @@ public:
             std::string msg = "Thermal alert: RTX " + std::to_string(static_cast<int>(snap.rtx_temp_c)) +
                               "C while Local AI active";
             if (ctx_->notify_alert) ctx_->notify_alert(msg);
-            if (rules.thermal_auto_stop_ai && snap.ai_running) {
-                win::kill_processes_by_name_fast("llama-server.exe");
-                win::kill_processes_by_name_fast("litellm.exe");
-                return {true, false, "", msg + " — auto-stopped Local AI", ""};
+            if (rules.thermal_auto_stop_ai && snap.ai_managed_running) {
+                std::string summary;
+                bool stopped_ok = stop_managed_local_ai(&summary);
+                return {stopped_ok, false, "", msg + " — auto-stopped managed Local AI (" + summary + ")", ""};
+            }
+            if (snap.ai_running && !snap.ai_managed_running) {
+                return {true, false, "", msg + " (external AI left untouched)", ""};
             }
             return {true, false, "", msg + " (auto-stop disabled)", ""};
         }

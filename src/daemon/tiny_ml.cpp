@@ -75,6 +75,7 @@ bool TinyGatekeeper::is_loaded() const {
 }
 
 std::array<double, 16> TinyGatekeeper::extract_features(const TelemetrySnapshot& snap, OperatingMode mode) {
+    const double effective_gpu_util = (snap.ai_running && !snap.non_ai_gpu_contending) ? 0.0 : snap.rtx_gpu_util_pct;
     return {
         snap.cpu_pct,
         snap.ram_used_pct,
@@ -82,7 +83,7 @@ std::array<double, 16> TinyGatekeeper::extract_features(const TelemetrySnapshot&
         snap.ram_delta_30s_gb,
         snap.rtx_vram_used_mb,
         snap.rtx_vram_free_mb,
-        snap.rtx_gpu_util_pct,
+        effective_gpu_util,
         snap.rtx_temp_c,
         snap.is_fullscreen ? 1.0 : 0.0,
         static_cast<double>(snap.fg_app_class),

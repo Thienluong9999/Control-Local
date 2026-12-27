@@ -338,6 +338,53 @@ bool query_process_image_path(uint32_t pid, std::string& out_path) {
     return true;
 }
 
+bool query_process_creation_time(uint32_t pid, uint64_t& out_ct_100ns) {
+    out_ct_100ns = 0;
+    if (pid == 0) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    FILETIME ct{}, et{}, kt{}, ut{};
+    BOOL ok = GetProcessTimes(h, &ct, &et, &kt, &ut);
+    CloseHandle(h);
+    if (!ok) return false;
+    ULARGE_INTEGER u{};
+    u.LowPart = ct.dwLowDateTime;
+    u.HighPart = ct.dwHighDateTime;
+    if (u.QuadPart == 0) return false;
+    out_ct_100ns = u.QuadPart;
+    return true;
+}
+
+bool is_same_process_instance(uint32_t pid, uint64_t expected_ct_100ns) {
+    if (pid == 0 || expected_ct_100ns == 0) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+    if (!h) return false;
+    DWORD code = 0;
+    FILETIME ct{}, et{}, kt{}, ut{};
+    BOOL alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    BOOL times_ok = alive && GetProcessTimes(h, &ct, &et, &kt, &ut);
+    CloseHandle(h);
+    if (!times_ok) return false;
+    ULARGE_INTEGER u{};
+    u.LowPart = ct.dwLowDateTime;
+    u.HighPart = ct.dwHighDateTime;
+    return u.QuadPart == expected_ct_100ns;
+}
+
+bool parse_strict_pid(std::string_view s, uint32_t& out_pid) {
+    out_pid = 0;
+    if (s.empty()) return false;
+    uint64_t val = 0;
+    for (char ch : s) {
+        if (ch < '0' || ch > '9') return false;
+        val = val * 10 + static_cast<uint64_t>(ch - '0');
+        if (val > 0xFFFFFFFFULL) return false;
+    }
+    if (val == 0) return false;
+    out_pid = static_cast<uint32_t>(val);
+    return true;
+}
+
 bool is_process_running(uint32_t pid) {
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
     if (!h) return false;

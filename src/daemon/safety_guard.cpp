@@ -1,4 +1,5 @@
 #include "daemon/safety_guard.hpp"
+#include "controllers/controller_registry.hpp"
 #include "common/win_utils.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -435,7 +436,9 @@ bool SafetyGuard::is_protected_process(uint32_t pid,
                                        const std::string& exe_path,
                                        uint32_t fg_pid,
                                        const std::string& fg_exe_path,
-                                       bool /*for_kill*/) const {
+                                       bool for_kill) const {
+    if (is_internal_classifier_pid(pid)) return true;
+    if (!for_kill && is_local_ai_process(pid, exe_path)) return true;
     if (pid != 0 && fg_pid != 0 && pid == fg_pid) return true;
     if (!exe_path.empty()) {
         if (is_system_deny_listed(exe_path)) return true;
@@ -469,11 +472,12 @@ SafetyTier SafetyGuard::evaluate_tier(const ActionRequest& req,
         if (req.action == "trim_process" || req.action == "set_eco_qos" || req.action == "kill_process") {
             uint32_t target_pid = json_param(req.params, "pid", 0u);
             if (target_pid == 0 && !req.target.empty()) {
-                bool all_digits = std::all_of(req.target.begin(), req.target.end(), [](unsigned char c) {
-                    return c >= '0' && c <= '9';
-                });
-                if (all_digits) {
-                    try { target_pid = static_cast<uint32_t>(std::stoul(req.target)); } catch (...) {}
+                win::parse_strict_pid(req.target, target_pid);
+            }
+            if (req.action == "kill_process" && target_pid == 0 && !req.target.empty()) {
+                const std::string target_low = win::to_lower_ascii(req.target);
+                if (!ends_with_sv(target_low, ".exe")) {
+                    return SafetyTier::Blocked;
                 }
             }
             std::string resolved_exe;
@@ -490,8 +494,21 @@ SafetyTier SafetyGuard::evaluate_tier(const ActionRequest& req,
                 return SafetyTier::Blocked;
             }
             std::string check_exe = !resolved_exe.empty() ? resolved_exe : req.target;
-            if (!is_user && is_protected_process(target_pid, check_exe, fg_pid, fg_exe_path, req.action == "kill_process")) {
-                return SafetyTier::Blocked;
+            if (!is_user) {
+                if (is_internal_classifier_pid(target_pid)) {
+                    return SafetyTier::Blocked;
+                }
+                if (req.action == "kill_process") {
+                    if (is_local_ai_process(target_pid, check_exe)) {
+                        return SafetyTier::Blocked;
+                    }
+                    if (profiler_ && !check_exe.empty() && profiler_->is_user_pinned(check_exe)) {
+                        return SafetyTier::Blocked;
+                    }
+                }
+                if (is_protected_process(target_pid, check_exe, fg_pid, fg_exe_path, req.action == "kill_process")) {
+                    return SafetyTier::Blocked;
+                }
             }
         }
     }
@@ -786,7 +803,11 @@ std::vector<AuditEntry> SafetyGuard::recent_audit(size_t max_count) const {
 
 void SafetyGuard::record_audit(const AuditEntry& entry) {
     nlohmann::json j = entry;
-    win::append_line_file(audit_path_, j.dump());
+    const std::string line = j.dump();
+    {
+        std::lock_guard<std::mutex> io_lk(audit_io_mtx_);
+        win::append_line_file(audit_path_, line);
+    }
     std::lock_guard<std::mutex> lk(mtx_);
     audit_recent_.push_front(entry);
     while (audit_recent_.size() > 200) {

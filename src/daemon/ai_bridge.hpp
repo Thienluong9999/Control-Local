@@ -34,7 +34,8 @@ public:
                                     const std::string& storage_ai_rules_md,
                                     const std::string& storage_grammar_gbnf,
                                     std::vector<StorageAiAdvice>& out_advice,
-                                    std::string& out_message);
+                                    std::string& out_message,
+                                    const TelemetrySnapshot* snap = nullptr);
 
 private:
     std::filesystem::path root_;

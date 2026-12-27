@@ -16,6 +16,17 @@ double round_100(double v) {
     return std::round(v / 100.0) * 100.0;
 }
 
+void clamp_rules_bounds(RulesConfig& rules) {
+    rules.ai_emergency_ram_free_gb = std::clamp(rules.ai_emergency_ram_free_gb, 0.4, 2.0);
+    rules.ai_emergency_ram_sustain_sec = std::clamp(rules.ai_emergency_ram_sustain_sec, 2, 30);
+    rules.poll_interval_normal_ms = std::clamp(rules.poll_interval_normal_ms, 250, 10000);
+    rules.poll_interval_shed_ms = std::clamp(rules.poll_interval_shed_ms, 1000, 30000);
+    rules.self_shed_gpu_sustain_sec = std::clamp(rules.self_shed_gpu_sustain_sec, 1, 60);
+    rules.self_shed_hysteresis_sec = std::clamp(rules.self_shed_hysteresis_sec, 3, 120);
+    rules.thermal_sustain_sec = std::clamp(rules.thermal_sustain_sec, 2, 60);
+    rules.proposal_timeout_sec = std::clamp(rules.proposal_timeout_sec, 10, 600);
+}
+
 } // namespace
 
 bool SafetyAllowlist::is_service_allowed(std::string_view name) const {
@@ -34,12 +45,14 @@ RulesConfig calibrate_rules_for_hardware(const RulesConfig& base, double ram_tot
     const double crit_min = out.ram_warn_gb + 1.0;
     const double crit_max = std::max(crit_min, ram - 0.5);
     out.ram_critical_gb = std::clamp(round_half(ram * 0.88), crit_min, crit_max);
-    out.self_shed_ram_free_gb = std::clamp(round_half(ram * 0.12), 1.5, 4.0);
+    const double shed_cap = std::max(1.0, round_half((ram - out.ram_critical_gb) - 0.5));
+    out.self_shed_ram_free_gb = std::min(std::clamp(round_half(ram * 0.08), 1.2, 2.5), shed_cap);
     out.wake_ai_min_ram_free_gb = std::clamp(round_half(ram * 0.22), 3.0, 8.0);
     out.wake_ai_min_vram_free_mb = (vram_total_mb > 500.0)
                                        ? std::clamp(round_100(vram_total_mb * 0.65), 1500.0, 4500.0)
                                        : 0.0;
     out.auto_calibrated = true;
+    clamp_rules_bounds(out);
     return out;
 }
 
@@ -53,6 +66,7 @@ RulesConfig load_rules_config(const std::filesystem::path& root) {
             cfg = j->get<RulesConfig>();
         } catch (...) {}
     }
+    clamp_rules_bounds(cfg);
     return cfg;
 }
 

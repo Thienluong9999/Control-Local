@@ -106,6 +106,14 @@ std::unique_ptr<IHwController> make_storage_controller(std::shared_ptr<Controlle
 std::vector<GpuPrefEntry> list_gpu_preferences(const ControllerContext& ctx);
 std::vector<StartupAppEntry> list_hkcu_startup_apps();
 std::vector<ServiceStatus> query_allowlisted_services(const SafetyAllowlist& allowlist);
+bool is_local_ai_process(uint32_t pid, std::string_view exe_or_name);
+bool is_managed_ai_pid(uint32_t pid);
+bool is_managed_ai_running(std::string* out_active_model = nullptr);
+bool is_external_ai_running();
+bool stop_managed_local_ai(std::string* out_summary = nullptr);
+void register_internal_classifier_pid(uint32_t pid);
+bool is_internal_classifier_pid(uint32_t pid);
+void update_configured_ai_stop_names(const std::vector<std::string>& names);
 bool is_local_ai_running(std::string* out_active_model = nullptr);
 double get_local_ai_idle_mins();
 

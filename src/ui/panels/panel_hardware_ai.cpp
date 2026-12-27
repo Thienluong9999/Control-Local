@@ -41,7 +41,7 @@ bool browse_script_file(std::string& out_path) {
     return browse_file_filter(out_path, L"Scripts & Launchers (*.bat;*.cmd;*.ps1;*.exe)\0*.bat;*.cmd;*.ps1;*.exe\0All Files (*.*)\0*.*\0");
 }
 
-std::string slugify_id(const std::string& name, const char* prefix) {
+std::string slugify_id(const std::string& name, const char* prefix, const AiProfilesConfig& cfg) {
     std::string out;
     for (unsigned char c : name) {
         if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) out.push_back(static_cast<char>(c));
@@ -49,7 +49,23 @@ std::string slugify_id(const std::string& name, const char* prefix) {
         else if (c == ' ' || c == '-' || c == '_') out.push_back('_');
     }
     if (out.empty()) out = win::generate_id(prefix);
-    return out;
+
+    auto id_exists = [&](const std::string& candidate) {
+        for (const auto& p : cfg.profiles) {
+            if (p.id == candidate) return true;
+        }
+        for (const auto& e : cfg.extensions) {
+            if (e.id == candidate) return true;
+        }
+        return false;
+    };
+
+    if (!id_exists(out)) return out;
+    for (int suffix = 2; suffix < 1000; ++suffix) {
+        std::string candidate = out + "-" + std::to_string(suffix);
+        if (!id_exists(candidate)) return candidate;
+    }
+    return win::generate_id(prefix);
 }
 
 } // namespace
@@ -203,13 +219,34 @@ void render_panel_hardware_ai(UiState& state, const UiSnapshotData& snap) {
     // Section 2: Local AI & Extensions (Dynamic, Plug-and-Play)
     ImGui::BeginChild("CardLocalAi", ImVec2(left_w, bottom_h), ImGuiChildFlags_Borders);
     ImGui::TextUnformatted("Local AI & Phần mở rộng (Models / .bat / .ps1)");
-    ImGui::SameLine();
-    if (snap.telemetry.ai_running) {
+    ImGui::Spacing();
+    if (snap.telemetry.ai_managed_running && snap.telemetry.ai_external_running) {
         draw_badge("ĐANG CHẠY", colors::Purple);
         ImGui::SameLine();
-        ImGui::Text("%s (%.1fp)", snap.telemetry.ai_active_model.c_str(), snap.telemetry.ai_idle_mins);
+        ImGui::Text("ControlLocal quản lý: %s (%.1fp)",
+                    snap.telemetry.ai_active_model.c_str(), snap.telemetry.ai_idle_mins);
+        draw_badge("Đang chạy bên ngoài (không tự dừng)", colors::Yellow);
+    } else if (snap.telemetry.ai_managed_running) {
+        draw_badge("ĐANG CHẠY", colors::Purple);
+        ImGui::SameLine();
+        ImGui::Text("ControlLocal quản lý: %s (%.1fp)",
+                    snap.telemetry.ai_active_model.c_str(), snap.telemetry.ai_idle_mins);
+    } else if (snap.telemetry.ai_external_running) {
+        draw_badge("Đang chạy bên ngoài (không tự dừng)", colors::Yellow);
     } else {
-        draw_badge("ĐÃ TẮT (0 MB VRAM)", colors::TextMuted);
+        draw_badge("ĐÃ TẮT", colors::TextMuted);
+        if (snap.telemetry.rtx_vram_used_mb >= 100.0) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("Local AI: 0 MB VRAM | dGPU đang dùng %.0f MB (app khác)",
+                                snap.telemetry.rtx_vram_used_mb);
+        }
+    }
+    if ((snap.telemetry.ai_managed_running || snap.telemetry.ai_external_running) &&
+        (snap.telemetry.rtx_vram_used_mb > 0.0 || snap.telemetry.ai_vram_mb > 0.0 || snap.telemetry.non_ai_vram_mb > 0.0)) {
+        ImGui::TextDisabled("VRAM: Local AI %.0f MB | App khác %.0f MB | Tổng dGPU %.0f MB",
+                            snap.telemetry.ai_vram_mb,
+                            snap.telemetry.non_ai_vram_mb,
+                            snap.telemetry.rtx_vram_used_mb);
     }
     ImGui::Separator();
 
@@ -237,18 +274,55 @@ void render_panel_hardware_ai(UiState& state, const UiSnapshotData& snap) {
         cfg_cls_enabled = snap.ai_profiles.classifier.enabled;
         ImGui::OpenPopup("Cài đặt Local AI & Classifier");
     }
-    ImGui::SameLine();
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.58f, 0.20f, 0.22f, 1.0f));
-    if (ImGui::SmallButton("Stop AI")) {
-        state.enqueue_action("local_ai", "stop_ai", "", nlohmann::json::object(), "Stop AI");
+
+    ImGui::BeginDisabled(!snap.telemetry.ai_managed_running);
+    ImGui::PushStyleColor(ImGuiCol_Button,
+                          snap.telemetry.ai_managed_running ? ImVec4(0.58f, 0.20f, 0.22f, 1.0f) : ImVec4(0.32f, 0.16f, 0.18f, 1.0f));
+    if (ImGui::SmallButton("Dừng AI")) {
+        state.enqueue_action("local_ai", "stop_ai", "", nlohmann::json::object(), "Stop AI (managed)");
     }
     ImGui::PopStyleColor();
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Chỉ dừng AI do ControlLocal quản lý — không tác động các phiên mở bên ngoài.");
+    }
+    if (snap.telemetry.ai_external_running) {
+        ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.72f, 0.34f, 0.10f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.84f, 0.42f, 0.14f, 1.0f));
+        if (ImGui::SmallButton("Dừng cả AI mở ngoài")) {
+            ImGui::OpenPopup("Xác nhận dừng tất cả AI");
+        }
+        ImGui::PopStyleColor(2);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Mở hộp thoại xác nhận trước khi dừng mọi tiến trình llama-server / litellm mở ngoài.");
+        }
+    }
+
+    if (ImGui::BeginPopupModal("Xác nhận dừng tất cả AI", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextColored(colors::Yellow, "Cảnh báo: Thao tác này sẽ đóng cả phiên AI mở bên ngoài!");
+        ImGui::Spacing();
+        ImGui::TextWrapped("Tất cả tiến trình llama-server / litellm (bao gồm cả phiên CLI hoặc benchmark chạy thủ công ở cổng ngoài) sẽ bị dừng ngay lập tức.");
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.72f, 0.26f, 0.12f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.86f, 0.34f, 0.16f, 1.0f));
+        if (ImGui::Button("Xác nhận dừng tất cả")) {
+            state.enqueue_action("local_ai", "stop_ai", "", {{"force_all", true}}, "Stop all AI (force_all)");
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::PopStyleColor(2);
+        ImGui::SameLine();
+        if (ImGui::Button("Hủy")) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
 
     // Dynamic list of Models + Extensions with Enable toggle, Run, and Delete
     ImGui::Spacing();
     if (ImGui::BeginTable("AiProfilesTbl", 4,
                           ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
-                          ImVec2(0.0f, std::max(105.0f, bottom_h - 115.0f)))) {
+                          ImVec2(0.0f, std::max(95.0f, bottom_h - 148.0f)))) {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("Bật", ImGuiTableColumnFlags_WidthFixed, 34.0f);
         ImGui::TableSetupColumn("Tên Model / Extension", ImGuiTableColumnFlags_WidthStretch, 2.0f);
@@ -325,7 +399,7 @@ void render_panel_hardware_ai(UiState& state, const UiSnapshotData& snap) {
         if (ImGui::Button("Lưu Model") && new_name_buf[0] != '\0' && new_path_buf[0] != '\0') {
             AiProfilesConfig updated = snap.ai_profiles;
             AiProfileEntry entry;
-            entry.id = slugify_id(new_name_buf, "model");
+            entry.id = slugify_id(new_name_buf, "model", updated);
             entry.name = new_name_buf;
             entry.kind = "gguf";
             entry.enabled = true;
@@ -356,7 +430,7 @@ void render_panel_hardware_ai(UiState& state, const UiSnapshotData& snap) {
         if (ImGui::Button("Lưu Extension") && new_name_buf[0] != '\0' && new_path_buf[0] != '\0') {
             AiProfilesConfig updated = snap.ai_profiles;
             AiProfileEntry entry;
-            entry.id = slugify_id(new_name_buf, "ext");
+            entry.id = slugify_id(new_name_buf, "ext", updated);
             entry.name = new_name_buf;
             entry.kind = "script";
             entry.enabled = true;

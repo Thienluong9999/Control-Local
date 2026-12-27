@@ -96,12 +96,21 @@ public:
         if (req.action == "set_eco_qos") {
             uint32_t pid = json_param(req.params, "pid", 0u);
             if (pid == 0 && !req.target.empty()) {
-                try { pid = static_cast<uint32_t>(std::stoul(req.target)); } catch (...) {}
+                win::parse_strict_pid(req.target, pid);
             }
             bool enabled = json_param(req.params, "enabled", true);
             if (pid == 0) return {false, false, "", "Invalid PID for set_eco_qos", ""};
+            if (is_internal_classifier_pid(pid)) {
+                return {false, false, "", "Blocked: internal classifier process", ""};
+            }
             std::string exe;
             win::query_process_image_path(pid, exe);
+            if (is_local_ai_process(pid, exe)) {
+                return {false, false, "", "Blocked: Local AI process", ""};
+            }
+            if (req.origin != "user" && ctx_ && ctx_->is_user_pinned && !exe.empty() && ctx_->is_user_pinned(exe)) {
+                return {false, false, "", "Blocked: user-pinned application", ""};
+            }
             if (ctx_ && ctx_->is_protected_process && ctx_->is_protected_process(pid, exe, false)) {
                 return {false, false, "", "Blocked: protected/foreground/game/anti-cheat process", ""};
             }
@@ -127,7 +136,18 @@ public:
             for (const auto& p : procs) {
                 if (p.bg_policy != "pause_on_heavy") continue;
                 if (p.exe_path.empty() || p.user_pinned) continue;
+                if (is_internal_classifier_pid(p.pid)) continue;
+                if (is_local_ai_process(p.pid, p.exe_path)) continue;
                 if (ctx_->is_protected_process && ctx_->is_protected_process(p.pid, p.exe_path, true)) continue;
+
+                uint64_t expected_ct = 0;
+                if (!win::query_process_creation_time(p.pid, expected_ct)) continue;
+                std::string live_exe;
+                if (!win::query_process_image_path(p.pid, live_exe) ||
+                    win::canonical_path(live_exe) != win::canonical_path(p.exe_path)) {
+                    continue;
+                }
+                if (!win::is_same_process_instance(p.pid, expected_ct)) continue;
 
                 EnumCloseData data{p.pid, false};
                 EnumWindows(post_close_enum, reinterpret_cast<LPARAM>(&data));
@@ -203,15 +223,17 @@ public:
         if (req.action == "kill_process") {
             uint32_t pid = json_param(req.params, "pid", 0u);
             if (pid == 0 && !req.target.empty()) {
-                try { pid = static_cast<uint32_t>(std::stoul(req.target)); } catch (...) {}
+                win::parse_strict_pid(req.target, pid);
             }
             if (pid <= 4 || pid == GetCurrentProcessId()) {
                 return {false, false, "", "Blocked: invalid or self PID", ""};
             }
+            if (is_internal_classifier_pid(pid)) {
+                return {false, false, "", "Blocked: internal classifier process", ""};
+            }
             std::string exe;
             win::query_process_image_path(pid, exe);
             std::string check_name = !exe.empty() ? exe : req.target;
-            // Always block system deny-list and anti-cheat even for user origin
             if (!check_name.empty()) {
                 std::string b = win::basename_lower(check_name);
                 if (b == "system" || b == "idle" || b == "registry" || b == "smss.exe" || b == "csrss.exe" ||
@@ -223,19 +245,28 @@ public:
                     return {false, false, "", "Blocked: system or anti-cheat protected process", ""};
                 }
             }
+            if (req.origin != "user") {
+                if (is_local_ai_process(pid, check_name)) {
+                    return {false, false, "", "Blocked: Local AI process", ""};
+                }
+                if (ctx_ && ctx_->is_user_pinned && !exe.empty() && ctx_->is_user_pinned(exe)) {
+                    return {false, false, "", "Blocked: user-pinned application", ""};
+                }
+            }
             if (ctx_ && ctx_->is_protected_process && ctx_->is_protected_process(pid, exe, true)) {
                 return {false, false, "", "Blocked: protected/foreground/game/anti-cheat process", ""};
             }
-            if (!win::is_process_running(pid)) {
+            uint64_t expected_ct = 0;
+            if (!win::query_process_creation_time(pid, expected_ct) || !win::is_same_process_instance(pid, expected_ct)) {
                 return {false, false, "", "Process not running: PID " + std::to_string(pid), ""};
             }
             // Graceful WM_CLOSE first, wait up to 1s, then PROCESS_TERMINATE fallback
             EnumCloseData data{pid, false};
             EnumWindows(post_close_enum, reinterpret_cast<LPARAM>(&data));
             if (data.sent) {
-                for (int i = 0; i < 10 && win::is_process_running(pid); ++i) Sleep(100);
+                for (int i = 0; i < 10 && win::is_same_process_instance(pid, expected_ct); ++i) Sleep(100);
             }
-            if (!win::is_process_running(pid)) {
+            if (!win::is_same_process_instance(pid, expected_ct)) {
                 return {true, false, "", "Gracefully closed PID " + std::to_string(pid), ""};
             }
             bool ok = win::terminate_process_fast(pid, 1);

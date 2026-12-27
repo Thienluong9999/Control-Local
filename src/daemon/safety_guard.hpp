@@ -76,6 +76,7 @@ private:
 
     std::filesystem::path audit_path_;
     AppProfiler* profiler_ = nullptr;
+    mutable std::mutex audit_io_mtx_;
     mutable std::mutex mtx_;
     SafetyAllowlist allowlist_;
     std::vector<ActionSpec> specs_;

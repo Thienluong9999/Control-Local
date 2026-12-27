@@ -1,12 +1,20 @@
 #include "daemon/telemetry_nvml.hpp"
+#include "common/win_utils.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <dxgi.h>
+#include <pdh.h>
+#include <pdhmsg.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace cl {
@@ -66,25 +74,174 @@ struct NvmlFns {
     FnGetProcsV3 get_cmp_procs = nullptr;
 } g_nvml;
 
+// Persistent per-instance WDDM PDH fallback state (kept here so telemetry_nvml.hpp stays unchanged).
+struct WddmVramPdhState {
+    PDH_HQUERY query = nullptr;
+    PDH_HCOUNTER counter = nullptr;
+    std::vector<std::wstring> nvidia_luids;
+    std::vector<uint8_t> buf;
+    bool initialized = false;
+    bool ready = false;
+
+    ~WddmVramPdhState() {
+        if (query) {
+            PdhCloseQuery(query);
+            query = nullptr;
+            counter = nullptr;
+        }
+    }
+};
+
+std::mutex g_pdh_mtx;
+std::unordered_map<const NvmlTelemetry*, WddmVramPdhState> g_pdh_states;
+
+std::vector<std::wstring> query_nvidia_luid_tokens() {
+    std::vector<std::wstring> tokens;
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) {
+        return tokens;
+    }
+    IDXGIAdapter1* adapter = nullptr;
+    for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) &&
+            (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 &&
+            desc.VendorId == 0x10DE) {
+            wchar_t buf[64]{};
+            swprintf_s(buf, L"luid_0x%08lx_0x%08lx",
+                       static_cast<unsigned long>(desc.AdapterLuid.HighPart),
+                       static_cast<unsigned long>(desc.AdapterLuid.LowPart));
+            tokens.emplace_back(buf);
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    return tokens;
+}
+
+bool ensure_wddm_pdh_ready(WddmVramPdhState& st) {
+    if (st.initialized) return st.ready;
+    st.initialized = true;
+    st.nvidia_luids = query_nvidia_luid_tokens();
+
+    PDH_HQUERY q = nullptr;
+    if (PdhOpenQueryW(nullptr, 0, &q) != ERROR_SUCCESS || !q) {
+        return false;
+    }
+    PDH_HCOUNTER c = nullptr;
+    if (PdhAddEnglishCounterW(q, L"\\GPU Process Memory(*)\\Dedicated Usage", 0, &c) != ERROR_SUCCESS || !c) {
+        PdhCloseQuery(q);
+        return false;
+    }
+    st.query = q;
+    st.counter = c;
+    st.ready = true;
+    return true;
+}
+
+bool parse_pdh_gpu_pid(std::wstring_view name_low, uint32_t& out_pid) {
+    if (name_low.size() < 6 || name_low.compare(0, 4, L"pid_") != 0) return false;
+    size_t pos = 4;
+    uint64_t pid = 0;
+    bool has_digit = false;
+    while (pos < name_low.size() && name_low[pos] >= L'0' && name_low[pos] <= L'9') {
+        has_digit = true;
+        pid = pid * 10 + static_cast<uint64_t>(name_low[pos] - L'0');
+        if (pid > 0xFFFFFFFFULL) return false;
+        ++pos;
+    }
+    if (!has_digit || pid <= 4 || pos >= name_low.size() || name_low[pos] != L'_') return false;
+    out_pid = static_cast<uint32_t>(pid);
+    return true;
+}
+
+void poll_wddm_pid_vram(const NvmlTelemetry* owner,
+                        const std::unordered_set<uint32_t>& unavailable_pids,
+                        std::unordered_map<uint32_t, double>& out_pid_vram_mb) {
+    std::lock_guard<std::mutex> lk(g_pdh_mtx);
+    auto& st = g_pdh_states[owner];
+    if (!ensure_wddm_pdh_ready(st)) return;
+    if (PdhCollectQueryData(st.query) != ERROR_SUCCESS) return;
+
+    DWORD buf_size = 0;
+    DWORD item_count = 0;
+    PDH_STATUS status = PdhGetFormattedCounterArrayW(st.counter, PDH_FMT_LARGE, &buf_size, &item_count, nullptr);
+    if (status != PDH_MORE_DATA || buf_size == 0) return;
+
+    if (st.buf.size() < buf_size) st.buf.resize(buf_size);
+    auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(st.buf.data());
+    if (PdhGetFormattedCounterArrayW(st.counter, PDH_FMT_LARGE, &buf_size, &item_count, items) != ERROR_SUCCESS) {
+        return;
+    }
+
+    std::unordered_map<uint32_t, double> pdh_totals_mb;
+    const bool filter_luid = !st.nvidia_luids.empty();
+    for (DWORD i = 0; i < item_count; ++i) {
+        const DWORD cstat = items[i].FmtValue.CStatus;
+        if (cstat != PDH_CSTATUS_VALID_DATA && cstat != PDH_CSTATUS_NEW_DATA) continue;
+        const LONGLONG bytes = items[i].FmtValue.largeValue;
+        if (bytes <= 0 || !items[i].szName) continue;
+
+        std::wstring name_low = items[i].szName;
+        std::transform(name_low.begin(), name_low.end(), name_low.begin(), [](wchar_t ch) {
+            return (ch >= L'A' && ch <= L'Z') ? static_cast<wchar_t>(ch + 32) : ch;
+        });
+
+        uint32_t pid = 0;
+        if (!parse_pdh_gpu_pid(name_low, pid)) continue;
+
+        if (filter_luid) {
+            bool luid_match = false;
+            for (const auto& tok : st.nvidia_luids) {
+                if (name_low.find(tok) != std::wstring::npos) {
+                    luid_match = true;
+                    break;
+                }
+            }
+            if (!luid_match) continue;
+        } else if (!unavailable_pids.empty() && unavailable_pids.find(pid) == unavailable_pids.end()) {
+            continue;
+        }
+
+        double mb = static_cast<double>(bytes) / (1024.0 * 1024.0);
+        pdh_totals_mb[pid] += mb;
+    }
+
+    for (const auto& [pid, mb] : pdh_totals_mb) {
+        if (mb > 0.0) {
+            out_pid_vram_mb[pid] = std::max(out_pid_vram_mb[pid], mb);
+        }
+    }
+}
+
 template <typename Fn>
 Fn load_sym(HMODULE mod, const char* name) {
     return reinterpret_cast<Fn>(GetProcAddress(mod, name));
 }
 
-void collect_procs(FnGetProcsV3 fn, nvmlDevice_t dev, std::unordered_map<uint32_t, double>& out) {
-    if (!fn) return;
+bool collect_procs(FnGetProcsV3 fn,
+                   nvmlDevice_t dev,
+                   std::unordered_map<uint32_t, double>& out,
+                   std::unordered_set<uint32_t>& out_unavailable_pids) {
+    if (!fn) return false;
+    bool saw_unavailable = false;
     unsigned int count = 0;
     fn(dev, &count, nullptr);
-    if (count == 0) return;
+    if (count == 0) return false;
     if (count > 256) count = 256;
     std::vector<NvmlProcessInfo_v2> buf(count);
     if (fn(dev, &count, buf.data()) == kNvmlSuccess) {
         for (unsigned int i = 0; i < count; ++i) {
-            if (buf[i].usedGpuMemory == ~0ULL) continue;
+            if (buf[i].usedGpuMemory == ~0ULL) {
+                out_unavailable_pids.insert(buf[i].pid);
+                saw_unavailable = true;
+                continue;
+            }
             double mb = static_cast<double>(buf[i].usedGpuMemory) / (1024.0 * 1024.0);
             out[buf[i].pid] = std::max(out[buf[i].pid], mb);
         }
     }
+    return saw_unavailable;
 }
 
 } // namespace
@@ -92,6 +249,10 @@ void collect_procs(FnGetProcsV3 fn, nvmlDevice_t dev, std::unordered_map<uint32_
 NvmlTelemetry::NvmlTelemetry() = default;
 
 NvmlTelemetry::~NvmlTelemetry() {
+    {
+        std::lock_guard<std::mutex> lk(g_pdh_mtx);
+        g_pdh_states.erase(this);
+    }
     if (initialized_ && g_nvml.shutdown) {
         g_nvml.shutdown();
     }
@@ -190,8 +351,14 @@ void NvmlTelemetry::poll(TelemetrySnapshot& snap, std::unordered_map<uint32_t, d
         snap.rtx_pstate = static_cast<uint32_t>(pstate >= 0 ? pstate : 0);
     }
 
-    collect_procs(g_nvml.get_gfx_procs, device_, out_pid_vram_mb);
-    collect_procs(g_nvml.get_cmp_procs, device_, out_pid_vram_mb);
+    std::unordered_set<uint32_t> unavailable_pids;
+    bool saw_unavailable = collect_procs(g_nvml.get_gfx_procs, device_, out_pid_vram_mb, unavailable_pids);
+    saw_unavailable = collect_procs(g_nvml.get_cmp_procs, device_, out_pid_vram_mb, unavailable_pids) || saw_unavailable;
+
+    // On Windows WDDM, NVML often returns ~0ULL (NVML_VALUE_NOT_AVAILABLE) for per-PID VRAM.
+    if (saw_unavailable || (snap.rtx_vram_used_mb >= 200.0 && out_pid_vram_mb.empty())) {
+        poll_wddm_pid_vram(this, unavailable_pids, out_pid_vram_mb);
+    }
 }
 
 } // namespace cl

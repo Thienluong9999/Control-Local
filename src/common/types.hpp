@@ -304,8 +304,13 @@ struct TelemetrySnapshot {
     int battery_pct = 100;
     std::vector<DiskUsage> disks;
     bool ai_running = false;
+    bool ai_managed_running = false;
+    bool ai_external_running = false;
     std::string ai_active_model;
     double ai_idle_mins = 0.0;
+    double ai_vram_mb = 0.0;
+    double non_ai_vram_mb = 0.0;
+    bool non_ai_gpu_contending = false;
     int unknown_heavy_count = 0;
     double bg_heavy_ram_gb = 0.0;
     bool bg_group_paused = false;
@@ -419,6 +424,8 @@ struct RulesConfig {
     double ram_warn_gb = 15.5;
     double ram_critical_gb = 20.5;
     double self_shed_ram_free_gb = 2.5;
+    double ai_emergency_ram_free_gb = 0.8;
+    int ai_emergency_ram_sustain_sec = 5;
     double self_shed_gpu_util_pct = 85.0;
     int self_shed_gpu_sustain_sec = 5;
     int self_shed_hysteresis_sec = 15;
@@ -729,8 +736,13 @@ inline void to_json(nlohmann::json& j, const TelemetrySnapshot& t) {
         {"battery_pct", t.battery_pct},
         {"disks", t.disks},
         {"ai_running", t.ai_running},
+        {"ai_managed_running", t.ai_managed_running},
+        {"ai_external_running", t.ai_external_running},
         {"ai_active_model", t.ai_active_model},
         {"ai_idle_mins", t.ai_idle_mins},
+        {"ai_vram_mb", t.ai_vram_mb},
+        {"non_ai_vram_mb", t.non_ai_vram_mb},
+        {"non_ai_gpu_contending", t.non_ai_gpu_contending},
         {"unknown_heavy_count", t.unknown_heavy_count},
         {"bg_heavy_ram_gb", t.bg_heavy_ram_gb},
         {"bg_group_paused", t.bg_group_paused},
@@ -780,8 +792,13 @@ inline void from_json(const nlohmann::json& j, TelemetrySnapshot& t) {
     json_get_opt(j, "battery_pct", t.battery_pct);
     json_get_opt(j, "disks", t.disks);
     json_get_opt(j, "ai_running", t.ai_running);
+    json_get_opt(j, "ai_managed_running", t.ai_managed_running);
+    json_get_opt(j, "ai_external_running", t.ai_external_running);
     json_get_opt(j, "ai_active_model", t.ai_active_model);
     json_get_opt(j, "ai_idle_mins", t.ai_idle_mins);
+    json_get_opt(j, "ai_vram_mb", t.ai_vram_mb);
+    json_get_opt(j, "non_ai_vram_mb", t.non_ai_vram_mb);
+    json_get_opt(j, "non_ai_gpu_contending", t.non_ai_gpu_contending);
     json_get_opt(j, "unknown_heavy_count", t.unknown_heavy_count);
     json_get_opt(j, "bg_heavy_ram_gb", t.bg_heavy_ram_gb);
     json_get_opt(j, "bg_group_paused", t.bg_group_paused);
@@ -1001,6 +1018,8 @@ inline void to_json(nlohmann::json& j, const RulesConfig& r) {
         {"ram_warn_gb", r.ram_warn_gb},
         {"ram_critical_gb", r.ram_critical_gb},
         {"self_shed_ram_free_gb", r.self_shed_ram_free_gb},
+        {"ai_emergency_ram_free_gb", r.ai_emergency_ram_free_gb},
+        {"ai_emergency_ram_sustain_sec", r.ai_emergency_ram_sustain_sec},
         {"self_shed_gpu_util_pct", r.self_shed_gpu_util_pct},
         {"self_shed_gpu_sustain_sec", r.self_shed_gpu_sustain_sec},
         {"self_shed_hysteresis_sec", r.self_shed_hysteresis_sec},
@@ -1031,6 +1050,8 @@ inline void from_json(const nlohmann::json& j, RulesConfig& r) {
     json_get_opt(j, "ram_warn_gb", r.ram_warn_gb);
     json_get_opt(j, "ram_critical_gb", r.ram_critical_gb);
     json_get_opt(j, "self_shed_ram_free_gb", r.self_shed_ram_free_gb);
+    json_get_opt(j, "ai_emergency_ram_free_gb", r.ai_emergency_ram_free_gb);
+    json_get_opt(j, "ai_emergency_ram_sustain_sec", r.ai_emergency_ram_sustain_sec);
     json_get_opt(j, "self_shed_gpu_util_pct", r.self_shed_gpu_util_pct);
     json_get_opt(j, "self_shed_gpu_sustain_sec", r.self_shed_gpu_sustain_sec);
     json_get_opt(j, "self_shed_hysteresis_sec", r.self_shed_hysteresis_sec);

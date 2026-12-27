@@ -1,8 +1,25 @@
 #include "ui/settings/settings_registry.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace cl::ui {
+
+namespace {
+
+bool is_general_dirty(const RulesConfig& draft, const RulesConfig& saved) {
+    auto diff = [](double a, double b) { return std::fabs(a - b) > 0.01; };
+    return diff(draft.ram_warn_gb, saved.ram_warn_gb) ||
+           diff(draft.ram_critical_gb, saved.ram_critical_gb) ||
+           diff(draft.thermal_warn_c, saved.thermal_warn_c) ||
+           draft.thermal_auto_stop_ai != saved.thermal_auto_stop_ai ||
+           diff(draft.ai_auto_idle_mins, saved.ai_auto_idle_mins) ||
+           draft.ai_stop_on_battery != saved.ai_stop_on_battery ||
+           diff(draft.ai_emergency_ram_free_gb, saved.ai_emergency_ram_free_gb) ||
+           draft.ai_emergency_ram_sustain_sec != saved.ai_emergency_ram_sustain_sec;
+}
+
+} // namespace
 
 void render_settings_general(SettingsContext& ctx) {
     const float sc = ctx.sc;
@@ -41,6 +58,10 @@ void render_settings_general(SettingsContext& ctx) {
         draw_badge("[Đã tự cân chỉnh]", colors::Green);
     } else {
         draw_badge("[Chưa tự cân chỉnh]", colors::Yellow);
+    }
+    if (is_general_dirty(draft, snap.rules)) {
+        ImGui::SameLine();
+        draw_badge("[Chưa lưu]", colors::Orange);
     }
     ImGui::Spacing();
 
@@ -109,6 +130,21 @@ void render_settings_general(SettingsContext& ctx) {
     }
     any_active |= ImGui::IsItemActive();
     ImGui::Checkbox("Tự tắt Local AI khi rút sạc (chạy pin)", &draft.ai_stop_on_battery);
+
+    ImGui::Spacing();
+    ImGui::SetNextItemWidth(280.0f * sc);
+    float emerg_ram_f = std::clamp(static_cast<float>(draft.ai_emergency_ram_free_gb), 0.4f, 2.0f);
+    if (ImGui::SliderFloat("Ngưỡng RAM khẩn cấp khi chạy AI (GB)", &emerg_ram_f, 0.4f, 2.0f, "%.1f GB")) {
+        draft.ai_emergency_ram_free_gb = std::round(static_cast<double>(emerg_ram_f) * 10.0) * 0.1;
+    }
+    any_active |= ImGui::IsItemActive();
+
+    ImGui::SetNextItemWidth(280.0f * sc);
+    int emerg_sec = std::clamp(draft.ai_emergency_ram_sustain_sec, 2, 30);
+    if (ImGui::SliderInt("Thời gian xác nhận OOM AI trước khi xả (giây)", &emerg_sec, 2, 30, "%d giây")) {
+        draft.ai_emergency_ram_sustain_sec = emerg_sec;
+    }
+    any_active |= ImGui::IsItemActive();
     ImGui::EndChild();
 
     ctx.slider_active = any_active;

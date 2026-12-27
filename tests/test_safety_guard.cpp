@@ -54,6 +54,7 @@ int main() {
         {"gpu", "set_gpu_pref", cl::SafetyTier::Tier2RequireApproval, ""},
         {"memory", "trim_process", cl::SafetyTier::Tier0Auto, ""},
         {"bg_apps", "set_bg_policy", cl::SafetyTier::Tier2RequireApproval, ""},
+        {"bg_apps", "kill_process", cl::SafetyTier::Tier2RequireApproval, ""},
         {"service", "stop_service", cl::SafetyTier::Tier1AutoNotify, ""},
     };
 
@@ -83,6 +84,14 @@ int main() {
     CL_CHECK(guard.is_anti_cheat_listed("ACE-Guard Client.exe"));
     CL_CHECK(guard.is_anti_cheat_listed("SGuard64.exe"));
     CL_CHECK(guard.is_protected_process(1234, "C:\\Games\\Foo.exe", 1234, "", false));
+
+    // 2b. Local AI process protection (non-kill actions protect AI servers)
+    CL_CHECK(guard.is_protected_process(5555, "C:\\ai\\llama-server.exe", 0, "", false));
+    CL_CHECK(guard.is_protected_process(5556, "C:\\ai\\litellm.exe", 0, "", false));
+    CL_CHECK(cl::is_local_ai_process(5555, "C:\\ai\\llama-server.exe"));
+    CL_CHECK(cl::is_local_ai_process(5556, "litellm.exe"));
+    CL_CHECK(cl::is_local_ai_process(5557, "C:\\Ollama\\ollama.exe"));
+    CL_CHECK(!cl::is_local_ai_process(5558, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"));
 
     // 3. user_pinned blocks non-user changes (case/slash invariant)
     profiler.pin_app("D:\\Games\\SampleGame\\Client-Win64-Shipping.exe", 2, "keep_alive", "game");
@@ -224,6 +233,41 @@ int main() {
     auto rpol_rb = real_bg->rollback(rpol.rollback_token);
     CL_CHECK(rpol_rb.ok);
     CL_CHECK(profiler.get_bg_policy(policy_exe) == "keep_alive");
+
+    // 10b. Non-user kill_process on Local AI and user_pinned apps must be Blocked (not Tier-2)
+    CL_CHECK(guard.evaluate_tier(
+        {"bg_apps", "kill_process", "C:\\ai\\llama-server.exe", {}, "rule", "auto kill ai"},
+        cl::OperatingMode::Auto, 0, "") == cl::SafetyTier::Blocked);
+    CL_CHECK(guard.evaluate_tier(
+        {"bg_apps", "kill_process", "C:\\ai\\llama-server.exe", {}, "spark_ai", "ai kill ai"},
+        cl::OperatingMode::Auto, 0, "") == cl::SafetyTier::Blocked);
+    CL_CHECK(!guard.enqueue_proposal(
+        {"bg_apps", "kill_process", "C:\\ai\\llama-server.exe", {}, "spark_ai", "ai kill ai"},
+        "bad", "unknown", 0.9, cl::OperatingMode::Auto, 0, "").has_value());
+
+    CL_CHECK(guard.evaluate_tier(
+        {"bg_apps", "kill_process", "D:\\Games\\SampleGame\\Client-Win64-Shipping.exe", {}, "rule", "auto kill pinned"},
+        cl::OperatingMode::Auto, 0, "") == cl::SafetyTier::Blocked);
+    CL_CHECK(!guard.enqueue_proposal(
+        {"bg_apps", "kill_process", "D:\\Games\\SampleGame\\Client-Win64-Shipping.exe", {}, "spark_ai", "ai kill pinned"},
+        "bad", "game", 0.9, cl::OperatingMode::Auto, 0, "").has_value());
+
+    // 10c. Strict PID parsing rejects non-numeric/empty strings and accepts valid digits
+    uint32_t parsed_pid = 0;
+    CL_CHECK(!cl::win::parse_strict_pid("", parsed_pid));
+    CL_CHECK(!cl::win::parse_strict_pid("123abc", parsed_pid));
+    CL_CHECK(!cl::win::parse_strict_pid("-1", parsed_pid));
+    CL_CHECK(!cl::win::parse_strict_pid("0", parsed_pid));
+    CL_CHECK(cl::win::parse_strict_pid("12345", parsed_pid));
+    CL_CHECK(parsed_pid == 12345);
+
+    // 10d. Malformed non-.exe kill_process target must be Blocked (not queued as Tier-2)
+    CL_CHECK(guard.evaluate_tier(
+        {"bg_apps", "kill_process", "123abc", {}, "user", "malformed pid"},
+        cl::OperatingMode::Auto, 0, "") == cl::SafetyTier::Blocked);
+    CL_CHECK(guard.evaluate_tier(
+        {"bg_apps", "kill_process", "123abc", {}, "rule", "malformed pid"},
+        cl::OperatingMode::Auto, 0, "") == cl::SafetyTier::Blocked);
 
     std::filesystem::remove_all(tmp_dir);
     std::cout << "test_safety_guard: PASS\n";

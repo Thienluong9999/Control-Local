@@ -1,11 +1,16 @@
 #include "daemon/ai_bridge.hpp"
+#include "controllers/controller_registry.hpp"
 #include "common/win_utils.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <winhttp.h>
+
+#pragma comment(lib, "ws2_32.lib")
 
 #include <chrono>
 #include <filesystem>
@@ -20,6 +25,11 @@ struct JobGuard {
     HANDLE job = nullptr;
     HANDLE proc = nullptr;
     HANDLE thread = nullptr;
+    bool registered_classifier_pid = false;
+    void track_classifier_pid(uint32_t pid) {
+        register_internal_classifier_pid(pid);
+        registered_classifier_pid = (pid != 0);
+    }
     ~JobGuard() {
         if (proc) {
             TerminateProcess(proc, 0);
@@ -28,6 +38,9 @@ struct JobGuard {
         }
         if (thread) CloseHandle(thread);
         if (job) CloseHandle(job); // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE guarantees 100% cleanup
+        if (registered_classifier_pid) {
+            register_internal_classifier_pid(0);
+        }
     }
 };
 
@@ -69,11 +82,53 @@ std::string http_request(int port, const wchar_t* method, const wchar_t* path, c
     return response;
 }
 
-bool wait_server_ready(int port, int max_wait_ms = 25000) {
+bool is_local_port_available(int port) {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return true;
+    bool available = true;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s != INVALID_SOCKET) {
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<u_short>(port));
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
+            const int err = WSAGetLastError();
+            if (err == WSAEADDRINUSE || err == WSAEACCES) {
+                available = false;
+            }
+        }
+        closesocket(s);
+    }
+    WSACleanup();
+    return available;
+}
+
+bool preflight_classifier(const TelemetrySnapshot* snap, int port, std::string& out_error) {
+    if (is_local_ai_running(nullptr) || (snap && snap->nvml_available && snap->rtx_vram_free_mb < 1500.0)) {
+        out_error = "Skipped classifier: Local AI active or insufficient free VRAM";
+        return false;
+    }
+    if (!is_local_port_available(port)) {
+        out_error = "Classifier port " + std::to_string(port) + " already in use";
+        return false;
+    }
+    return true;
+}
+
+bool wait_server_ready(int port, HANDLE proc_handle, int max_wait_ms = 25000) {
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(max_wait_ms);
     while (std::chrono::steady_clock::now() < deadline) {
+        if (proc_handle && WaitForSingleObject(proc_handle, 0) != WAIT_TIMEOUT) {
+            return false;
+        }
         std::string r = http_request(port, L"GET", L"/health", "", 1000);
-        if (!r.empty() && r.find("ok") != std::string::npos) return true;
+        if (!r.empty()) {
+            try {
+                auto j = nlohmann::json::parse(r);
+                if (j.is_object() && j.value("status", "") == "ok") return true;
+            } catch (...) {}
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
     }
     return false;
@@ -123,6 +178,9 @@ bool AiBridge::classify_unknown_app(const TelemetrySnapshot& snap,
     } reset{busy_};
 
     int port = (ai_cfg.classifier.port >= 1024 && ai_cfg.classifier.port <= 65535) ? ai_cfg.classifier.port : 8089;
+    if (!preflight_classifier(&snap, port, out_message)) {
+        return false;
+    }
 
     JobGuard guard;
     guard.job = CreateJobObjectW(nullptr, nullptr);
@@ -152,11 +210,17 @@ bool AiBridge::classify_unknown_app(const TelemetrySnapshot& snap,
     }
     guard.proc = pi.hProcess;
     guard.thread = pi.hThread;
-    if (guard.job) AssignProcessToJobObject(guard.job, guard.proc);
-    ResumeThread(guard.thread);
+    guard.track_classifier_pid(pi.dwProcessId);
+    if (!guard.job || !AssignProcessToJobObject(guard.job, guard.proc) ||
+        ResumeThread(guard.thread) == static_cast<DWORD>(-1)) {
+        out_message = "Failed to initialize on-demand AI classifier process";
+        return false;
+    }
 
-    if (!wait_server_ready(port, 25000)) {
-        out_message = "On-demand AI classifier timed out starting on port " + std::to_string(port);
+    if (!wait_server_ready(port, guard.proc, 25000)) {
+        out_message = (WaitForSingleObject(guard.proc, 0) != WAIT_TIMEOUT)
+                          ? ("On-demand AI classifier exited unexpectedly on port " + std::to_string(port))
+                          : ("On-demand AI classifier timed out starting on port " + std::to_string(port));
         return false;
     }
 
@@ -232,7 +296,8 @@ bool AiBridge::analyze_storage_candidates(const std::vector<StorageCandidate>& c
                                           const std::string& storage_ai_rules_md,
                                           const std::string& storage_grammar_gbnf,
                                           std::vector<StorageAiAdvice>& out_advice,
-                                          std::string& out_message) {
+                                          std::string& out_message,
+                                          const TelemetrySnapshot* snap) {
     out_advice.clear();
     if (!ai_cfg.classifier.enabled) {
         out_message = "On-demand AI classifier is disabled in AI Settings";
@@ -283,6 +348,9 @@ bool AiBridge::analyze_storage_candidates(const std::vector<StorageCandidate>& c
     } reset{busy_};
 
     int port = (ai_cfg.classifier.port >= 1024 && ai_cfg.classifier.port <= 65535) ? ai_cfg.classifier.port : 8089;
+    if (!preflight_classifier(snap, port, out_message)) {
+        return false;
+    }
 
     JobGuard guard;
     guard.job = CreateJobObjectW(nullptr, nullptr);
@@ -312,11 +380,17 @@ bool AiBridge::analyze_storage_candidates(const std::vector<StorageCandidate>& c
     }
     guard.proc = pi.hProcess;
     guard.thread = pi.hThread;
-    if (guard.job) AssignProcessToJobObject(guard.job, guard.proc);
-    ResumeThread(guard.thread);
+    guard.track_classifier_pid(pi.dwProcessId);
+    if (!guard.job || !AssignProcessToJobObject(guard.job, guard.proc) ||
+        ResumeThread(guard.thread) == static_cast<DWORD>(-1)) {
+        out_message = "Failed to initialize on-demand AI storage advisor process";
+        return false;
+    }
 
-    if (!wait_server_ready(port, 25000)) {
-        out_message = "On-demand AI advisor timed out starting on port " + std::to_string(port);
+    if (!wait_server_ready(port, guard.proc, 25000)) {
+        out_message = (WaitForSingleObject(guard.proc, 0) != WAIT_TIMEOUT)
+                          ? ("On-demand AI advisor exited unexpectedly on port " + std::to_string(port))
+                          : ("On-demand AI advisor timed out starting on port " + std::to_string(port));
         return false;
     }
 
