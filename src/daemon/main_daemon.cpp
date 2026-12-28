@@ -716,6 +716,7 @@ struct DaemonApp {
             hs.fps_osd_preview = fps_osd_preview_now;
             hs.fps_osd_drag_unlocked = fps_osd_drag_unlocked.load();
             hs.suppressed_by_gaming_osd = fps_osd_suppress_bar;
+            hs.ai_configured = is_local_ai_configured(cfg.ai_profiles, hs.telemetry);
         }
         hs.pending_count = safety ? safety->list_pending().size() : 0;
         hs.hud_visible = tray.is_hud_visible();
@@ -1174,12 +1175,21 @@ struct DaemonApp {
                 cfg.ai_profiles = updated;
             }
             update_configured_ai_stop_names(collect_configured_ai_stop_names(updated));
+            push_hud_state_now();
             return ok_resp({{"ai_profiles", updated}});
         }
 
         if (cmd == "trigger_ai_classify") {
             std::string exe = json_param(payload, "exe_path", "");
             if (exe.empty()) return err_resp("Missing exe_path");
+            AiProfilesConfig ai_cfg;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                ai_cfg = cfg.ai_profiles;
+            }
+            if (!is_ai_classifier_ready(ai_cfg)) {
+                return ok_resp({{"started", false}, {"message", "AI Classifier is not enabled or configured (Tab 3 -> GPU & Local AI -> Cài đặt AI)"}});
+            }
             if (ai_bridge->is_busy()) {
                 return ok_resp({{"started", false}, {"message", "On-demand AI classifier is busy"}});
             }
@@ -1229,13 +1239,6 @@ struct DaemonApp {
         }
 
         if (cmd == "storage_ai_analyze") {
-            if (ai_bridge->is_busy()) {
-                return ok_resp({{"started", false}, {"message", "On-demand AI classifier is busy"}});
-            }
-            StorageScanStatus st = storage_scanner.get_status();
-            if (st.candidates.empty()) {
-                return ok_resp({{"started", false}, {"message", "No scan candidates to analyze"}});
-            }
             AiProfilesConfig ai_cfg;
             std::string s_rules, s_grammar;
             TelemetrySnapshot snap_copy;
@@ -1245,6 +1248,16 @@ struct DaemonApp {
                 s_rules = cfg.storage_ai_rules_md;
                 s_grammar = cfg.storage_grammar_gbnf;
                 snap_copy = telemetry;
+            }
+            if (!is_ai_classifier_ready(ai_cfg)) {
+                return ok_resp({{"started", false}, {"message", "AI Classifier is not enabled or configured (Tab 3 -> GPU & Local AI -> Cài đặt AI)"}});
+            }
+            if (ai_bridge->is_busy()) {
+                return ok_resp({{"started", false}, {"message", "On-demand AI classifier is busy"}});
+            }
+            StorageScanStatus st = storage_scanner.get_status();
+            if (st.candidates.empty()) {
+                return ok_resp({{"started", false}, {"message", "No scan candidates to analyze"}});
             }
             auto cands = st.candidates;
             storage_scanner.set_ai_busy(true);
@@ -1730,8 +1743,14 @@ struct DaemonApp {
                         }
                     }
                 }
-                // Automatic Spark wake when Tiny-ML says WAKE_AI_CLASSIFY and headroom gates strictly hold
-                if (dec.predicted_class == MlClass::WakeAiClassify &&
+                // Automatic Spark wake only when classifier is fully configured & ready and headroom gates hold
+                bool classifier_ready = false;
+                {
+                    std::lock_guard<std::mutex> lk(state_mtx);
+                    classifier_ready = is_ai_classifier_ready(cfg.ai_profiles);
+                }
+                if (classifier_ready &&
+                    dec.predicted_class == MlClass::WakeAiClassify &&
                     !snap.ai_running &&
                     !candidate_unk_exe.empty() &&
                     snap.ram_free_gb > rules.wake_ai_min_ram_free_gb &&
@@ -1798,6 +1817,10 @@ struct DaemonApp {
             hs.fps_osd_preview = osd_prev;
             hs.fps_osd_drag_unlocked = fps_osd_drag_unlocked.load();
             hs.suppressed_by_gaming_osd = osd_sup;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                hs.ai_configured = is_local_ai_configured(cfg.ai_profiles, snap);
+            }
             tray.update_state(hs);
 
             if (!did_initial_trim && (now - startup_ms) >= 3000) {

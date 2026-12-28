@@ -387,20 +387,22 @@ void render_header_bar(cl::ui::UiState& state, const cl::ui::UiSnapshotData& sna
         state.enqueue_action("memory", "trim_background_apps", "", nlohmann::json::object(), "Header Trim RAM");
     }
 
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!snap.telemetry.ai_managed_running);
-    ImGui::PushStyleColor(ImGuiCol_Button,
-                          snap.telemetry.ai_managed_running ? ImVec4(0.68f, 0.20f, 0.22f, 1.0f) : ImVec4(0.32f, 0.16f, 0.18f, 1.0f));
-    if (ImGui::Button("Stop AI", ImVec2(76.0f * sc, 26.0f * sc))) {
-        state.enqueue_action("local_ai", "stop_ai", "", nlohmann::json::object(), "Header Stop AI");
-    }
-    ImGui::PopStyleColor();
-    ImGui::EndDisabled();
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        if (!snap.telemetry.ai_managed_running && snap.telemetry.ai_external_running) {
-            ImGui::SetTooltip("Chỉ dừng AI do ControlLocal quản lý (không tác động phiên mở ngoài).\nVào mục GPU & Local AI nếu muốn dừng cả AI mở ngoài.");
-        } else {
-            ImGui::SetTooltip("Chỉ dừng AI do ControlLocal quản lý — không tác động các phiên llama-server/litellm mở ngoài.");
+    if (cl::is_local_ai_configured(snap.ai_profiles, snap.telemetry)) {
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!snap.telemetry.ai_managed_running);
+        ImGui::PushStyleColor(ImGuiCol_Button,
+                              snap.telemetry.ai_managed_running ? ImVec4(0.68f, 0.20f, 0.22f, 1.0f) : ImVec4(0.32f, 0.16f, 0.18f, 1.0f));
+        if (ImGui::Button("Stop AI", ImVec2(76.0f * sc, 26.0f * sc))) {
+            state.enqueue_action("local_ai", "stop_ai", "", nlohmann::json::object(), "Header Stop AI");
+        }
+        ImGui::PopStyleColor();
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            if (!snap.telemetry.ai_managed_running && snap.telemetry.ai_external_running) {
+                ImGui::SetTooltip("Chỉ dừng AI do ControlLocal quản lý (không tác động phiên mở ngoài).\nVào mục GPU & Local AI nếu muốn dừng cả AI mở ngoài.");
+            } else {
+                ImGui::SetTooltip("Chỉ dừng AI do ControlLocal quản lý — không tác động các phiên llama-server/litellm mở ngoài.");
+            }
         }
     }
 
@@ -499,7 +501,7 @@ void render_sidebar(int& active_tab, size_t pending_count) {
     ImGui::PushStyleColor(ImGuiCol_Text, cl::ui::colors::Cyan);
     ImGui::TextUnformatted("  CONTROL LOCAL");
     ImGui::PopStyleColor();
-    ImGui::TextDisabled("  v1.5.1 | User-mode");
+    ImGui::TextDisabled("  v1.5.2 | User-mode");
     ImGui::Separator();
     ImGui::Spacing();
 

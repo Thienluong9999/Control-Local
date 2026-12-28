@@ -10,13 +10,18 @@
 
 ## Key Features
 
-- **Single-EXE Multi-Call Design & Ultra-Low Footprint (v1.5.1):**
+- **Single-EXE Multi-Call Design & Ultra-Low Footprint (v1.5.2):**
   - Ships as **one standalone native binary: `ControlLocal.exe`** (static `/MT` CRT, zero VC++ Redistributables required), dispatching into isolated runtime roles via CLI flags (`--daemon`, `--ui`, `--elevated`, `--install-task`, `--uninstall`) while delay-loading DX11/UI DLLs:
   - **Background Daemon (`ControlLocal.exe` / `--daemon`):** idles around **~8–14 MB RAM**, **`< 0.5%` CPU idle** (ETW stopped at desktop -> `~0.03%` CPU), and **0 MiB dGPU VRAM** (headless, DX11 never loaded, zero periodic `EmptyWorkingSet` page-fault thrashing, zero periodic `schtasks.exe` spawning). Double-clicking `ControlLocal.exe` while the daemon is already running automatically opens/focuses the Dashboard.
   - **Dashboard UI (`ControlLocal.exe --ui`):** instant launch with a pre-rendered live Frame 1 (no white flash or `[OFFLINE]` blink), smooth **60 FPS VSync Flip-Model DX11** (`DXGI_SWAP_EFFECT_FLIP_DISCARD`) rendered on the **Intel/AMD integrated GPU** with event-driven idle (`MsgWaitForMultipleObjects`, **`< 0.5%` CPU** when still), and exits cleanly when closed (**0 MB retained RAM**).
   - **Elevated Helper (`ControlLocal.exe --elevated --from-task`):** runs only on demand via a 1-time Scheduled Task and exits immediately (**0 MB retained RAM**).
   - **Zero-Command First-Run Setup & Permissions Dialog:** on first launch, `ControlLocal.exe` opens a compact permissions window where you can tick **Auto-start & run in background with Windows** (~8 MB RAM, 0 MiB VRAM, no Admin needed) and optionally enable the **1-time Admin Helper** (Read-Only MFT Deep Scan, Standby Purge, and ETW FPS permission, 1 UAC prompt) — without pasting any PowerShell commands. You can re-open or toggle permissions anytime from the System Tray **`Quyền & Hệ thống`** submenu or Dashboard **`Cài đặt`**.
-- **Điểm mới v1.5.1 (Hardening, WDDM VRAM & Cô lập Local AI):**
+- **Điểm mới v1.5.2 (Tối ưu UX Local AI tùy chọn & tích hợp nhanh):**
+  - **Gọn sạch cho máy không có Local AI:** `config/ai_profiles.json` mặc định để trống (`profiles: []`, `extensions: []`, `classifier.enabled: false`). Khi chưa cấu hình AI và không có tiến trình AI chạy ngoài, ứng dụng tự ẩn nút `Stop AI` ở Header và `Tắt nhanh Local AI` ở Tray, rút gọn card `Nguồn điện` ở Tổng quan, mở rộng bảng Phân luồng GPU ở Tab 3 (chỉ giữ 1 khung mời tùy chọn gọn nhẹ), khóa nút phân tích AI ở Tab 4 kèm tooltip, và thu gọn mục `Local AI & Pin` / đánh thức Classifier trong Cài đặt. Mọi thành phần tự xuất hiện lại ngay khi thêm profile hoặc phát hiện AI chạy ngoài.
+  - **Quản lý đầy đủ trên UI (Thêm / Sửa / Nhân bản / Xóa có xác nhận):** Hỗ trợ sửa trực tiếp mọi model/script trong bảng (không cần xóa rồi thêm lại hay sửa tay JSON), nhân bản 1 click để thử nghiệm tham số khác, modal xác nhận trước khi xóa, badge cổng `:port` tự đọc từ `args`, cảnh báo `[Thiếu file]` kèm khóa nút `Chạy` khi đường dẫn hỏng, và chỉ hiện thanh thử `Phân loại AI` khi Classifier đã bật đủ cấu hình.
+  - **Hộp thoại cờ lệnh dài & Tùy chọn nâng cao:** Nâng buffer `args` từ `512` byte lên `2048` byte nhiều dòng (`InputTextMultiline`, Classifier `1024` byte) để không cắt cụt lệnh MoE dài. Tích hợp 4 preset nhanh (`Tool-Calling 16K`, `Chat/Coding 32K`, `Low-VRAM MoE`, `Ollama Serve`), nút chèn nhanh cờ phổ biến, cùng mục `Tùy chọn nâng cao` chỉnh `working_dir`, `stop_processes`, `cleanup_dirs` và `companions` (RAG/embedding/reranker).
+  - **Quét AI theo yêu cầu & Nhập/Xuất JSON:** Nút `Quét AI trên máy` (chỉ chạy khi người dùng bấm) kiểm tra `PATH`, Ollama mặc định và thư mục tự chọn (độ sâu `<= 2`, bỏ qua symlink/reparse point, tự gộp shard GGUF chia mảnh `*-00001-of-0000N.gguf`). Hỗ trợ nhập/xuất file `.json` (toàn bộ cấu hình hoặc từng profile lẻ, tự chống trùng `id`).
+- **Điểm trước đó v1.5.1 (Hardening, WDDM VRAM & Cô lập Local AI):**
   - **Tự động xả (SELF_SHED) theo tranh chấp GPU thực tế (NVML + WDDM PDH fallback):** Daemon tách riêng `ai_vram_mb` và `non_ai_vram_mb` theo từng PID qua NVML, và tự động fallback sang PDH `\GPU Process Memory(*)\Dedicated Usage` (lọc theo LUID DXGI của card NVIDIA) khi NVML trả `NVML_VALUE_NOT_AVAILABLE` (`~0ULL`) hoặc VRAM >= `200 MB` nhưng bản đồ PID rỗng (không dùng driver Ring-0, an toàn với Anti-Cheat). Điều kiện `gpu_sustained` chỉ kích hoạt khi có ứng dụng/game không phải AI thực sự tranh chấp GPU (`non_ai_gpu_contending`), không kích hoạt nhầm khi Local AI tự dùng GPU để suy luận.
   - **Bảo vệ chống tràn RAM (OOM) 2 giai đoạn cho Local AI:** Cấu hình `ai_emergency_ram_free_gb` (mặc định `0.8 GB`, giới hạn `[0.4, 2.0] GB`) và `ai_emergency_ram_sustain_sec` (mặc định `5s`, giới hạn `[2, 30] s`) giúp dọn/trim ứng dụng nền không phải AI và gửi cảnh báo qua khay hệ thống trước, thay vì tắt AI ngay khi RAM trống còn `2.5-3.0 GB`.
   - **Miễn nhiễm SELF_SHED trong chế độ `AI Work`:** Khi ở chế độ `AI Work` (`OperatingMode::AiCoding`), hệ thống chặn việc tự động dừng AI vì áp lực RAM/GPU/game và reset bộ đếm hysteresis tương ứng, trong khi vẫn trim ứng dụng nền và cảnh báo qua khay hệ thống. Tùy chọn `thermal_auto_stop_ai` vẫn do người dùng kiểm soát riêng và chỉ áp dụng cho AI được quản lý.
@@ -219,7 +224,7 @@ Control Local switches automatically between the desktop **Mini Hardware Bar** a
   - **Fullscreen Auto-Hide:** hides automatically during both **Exclusive** and **Borderless Fullscreen** apps/videos when `hud_auto_hide_fullscreen` is enabled.
 
 ### Dashboard Walkthrough — 4 Main Tabs + `Cài đặt & Nhật ký`
-The Dashboard Header shows 5 clean 1-click mode buttons (`Auto`, `Gaming`, `AI Work`, `Eco`, `Manual`) plus `[Trim RAM]`, `[Stop AI]`, `[Mini Bar]`, and status badges. Whenever a Tier-2 AI proposal awaits confirmation, a compact yellow **Approval Banner** appears at the top of the window across every tab with inline `[Duyệt]`, `[Từ chối]`, and `[Xem tất cả]` buttons.
+The Dashboard Header shows 5 clean 1-click mode buttons (`Auto`, `Gaming`, `AI Work`, `Eco`, `Manual`) plus `[Trim RAM]`, `[Mini Bar]`, status badges, and `[Stop AI]` (chỉ hiện khi máy đã cấu hình Local AI hoặc phát hiện tiến trình AI đang chạy). Whenever a Tier-2 AI proposal awaits confirmation, a compact yellow **Approval Banner** appears at the top of the window across every tab with inline `[Duyệt]`, `[Từ chối]`, and `[Xem tất cả]` buttons.
 
 #### 1. `Tổng quan` (Monitor)
 4 live auto-scaled charts (CPU with `% | GHz | °C` and auto-detected CPU name/core count, RAM with dynamic calibrated warning line, iGPU, and dGPU with auto-detected GPU name + temp/VRAM/utilization), a compact **Gaming / Rendering FPS** strip (shown while a game/3D app or ETW session is active, with FPS, frametime, Avg, 1% Low, frametime plot, Reset, and OSD toggle), a compact **Power (Desktop AC / Battery) / Local AI / Fixed Disks** strip, and the **Top 5 RAM** applications list.
@@ -257,10 +262,27 @@ Keeps the exact **2 top-level tabs** (`Cài đặt` and `Duyệt AI & Nhật ký
 
 ## Attaching Custom GGUF Models & Scripts
 
-Control Local keeps personal paths out of Git. Configure your own models and scripts in either of two ways:
+Control Local keeps personal paths out of Git. Local AI hoàn toàn **tùy chọn** — ứng dụng tự động chuyển đổi giữa **Chế độ gọn (chưa có AI)** và **Chế độ đầy đủ (có AI)** dựa trên `is_local_ai_configured` (có ít nhất 1 trong: `llama_server_exe`, `classifier.model_path`, `profiles`, `extensions`, hoặc đang có tiến trình AI chạy ngoài) và `is_ai_classifier_ready` (cả 3 đều đúng: `classifier.enabled == true`, có `llama_server_exe`, và có `classifier.model_path`).
 
-1. **Via Dashboard Tab 3 (`GPU & Local AI`):** Edit the `llama-server.exe` path, classifier model, GGUF profiles, or `.bat` / `.ps1` script extensions and click **Save** (automatically written to `config/ai_profiles.local.json`).
-2. **Directly via `config/ai_profiles.local.json`** (gitignored — copy from `config/ai_profiles.json` as a template):
+### Không có gì vs Có Local AI (so sánh hành vi)
+
+| Khu vực | Khi KHÔNG có Local AI (mặc định, chưa cấu hình & không có AI chạy ngoài) | Khi CÓ Local AI (đã thêm engine/model/script hoặc phát hiện AI chạy ngoài) |
+|---|---|---|
+| **Header Dashboard** | Ẩn nút `Stop AI` cho gọn thanh trên. | Hiện nút `Stop AI` (chỉ dừng AI do Control Local quản lý; bị khóa nếu chỉ có AI mở ngoài). |
+| **System Tray** | Ẩn mục `Tắt nhanh Local AI`. | Hiện mục `Tắt nhanh Local AI`. |
+| **Tab 1 (`Tổng quan`)** | Card tiêu đề `Nguồn điện`, không hiện dòng trạng thái AI. | Card `Nguồn & Local AI`: hiện trạng thái chạy/rảnh, hoặc `Local AI: Đã tắt` (kèm VRAM ứng dụng khác nếu `>= 100 MB`). |
+| **Tab 3 (`GPU & Local AI`)** | Bảng Phân luồng GPU tự mở rộng rộng hơn; khung Local AI thu gọn thành dải tùy chọn với 3 nút: `+ Thêm Model / Script`, `Quét AI trên máy`, `Nhập JSON`. Không hiện thanh thử `Phân loại AI`. | Hiện đầy đủ thanh công cụ 2 hàng (`+ Thêm Model`, `+ Thêm Script`, `Quét AI`, `Cài đặt AI`, `Nhập JSON`, `Xuất JSON`, `Dừng AI`, và nút `Dừng cả AI mở ngoài` có xác nhận khi phát hiện phiên ngoài), bảng `AiProfilesTbl` kèm badge `:port` / `[Thiếu file]` và nút `Chạy` / `Sửa` / `Nhân bản` / `Xuất` / `Xóa`. Thanh thử `Phân loại AI` chỉ hiện khi Classifier đã bật đủ 3 điều kiện. |
+| **Tab 4 (`Dọn rác & File`)** | Nút `Phân tích mục lạ bằng AI` bị khóa kèm tooltip hướng dẫn cấu hình tùy chọn tại Tab 3. | Vẫn khóa nếu chưa bật đủ Classifier; mở khóa ngay khi `classifier.enabled == true` kèm đủ `llama_server_exe` và `classifier.model_path`. |
+| **Cài đặt (`Hệ thống & Ngưỡng` & `Nâng cao`)** | Nhóm `Local AI & Pin` (gồm cả `Tự tắt Local AI khi quá nhiệt dGPU kéo dài`) và nhóm `Đánh thức AI Classifier` đều thu gọn mặc định trong tiêu đề tùy chọn. | Mở sẵn để chỉnh `thermal_auto_stop_ai`, idle timeout, battery rule, OOM guard 2 giai đoạn và ngưỡng đánh thức AI Classifier. |
+| **Daemon / `SELF_SHED` nền** | Không đụng tới tiến trình AI và không tự gọi Classifier nền (`WakeAiClassify` bị bỏ qua hoàn toàn). Nếu gọi trực tiếp IPC `trigger_ai_classify` / `storage_ai_analyze`, daemon trả sớm `{started: false}` mà không spawn thread hay bắn thông báo Tray (trên UI, các nút tương ứng đã bị ẩn/khóa nên không gây toast lỗi; gọi thẳng qua IPC sẽ nhận toast báo chưa bật Classifier). | Bảo vệ PID AI / Classifier khỏi `EmptyWorkingSet` và EcoQoS, tách `ai_vram_mb` vs `non_ai_vram_mb`, áp dụng OOM guard 2 giai đoạn (`ai_emergency_ram_free_gb`, `ai_emergency_ram_sustain_sec`), miễn nhiễm `SELF_SHED` trong `AI Work` và chỉ tự dừng AI do Control Local quản lý. |
+
+- **Lưu ý trạng thái Classifier:** Việc chỉ thêm model chat/code hoặc script (mà không bật Classifier) sẽ mở Chế độ đầy đủ ở Tab 3, nhưng **vẫn giữ tắt** thanh thử `Phân loại AI` ở Tab 3 và nút `Phân tích mục lạ bằng AI` ở Tab 4 cho đến khi bật đủ `enabled`, `llama_server_exe`, và `classifier.model_path`.
+- **Quay về Chế độ gọn:** Xóa hết profile/extension trong bảng Tab 3, mở `Cài đặt AI` rồi xóa trống cả `llama-server.exe` lẫn `Classifier .gguf` (và tắt nếu đang chạy). Khi lưu xong và không còn AI chạy ngoài, giao diện tự thu gọn lại.
+
+### Cách gắn GGUF model & script
+
+1. **Via Dashboard Tab 3 (`GPU & Local AI`):** Click **`+ Thêm Model`**, **`+ Thêm Script`**, **`Quét AI`**, or **`Nhập JSON`** to integrate `llama-server.exe`, `.gguf` models (with multi-line `2048`-byte args flattened safely to spaces on save/launch, 4 presets, quick flag chips, and advanced `working_dir`/`stop_processes`/`cleanup_dirs`/`companions`), Ollama, or `.bat`/`.ps1` scripts. Every row supports **`Chạy`**, **`Sửa`**, **`Nhân bản`**, **`Xuất`**, and **`Xóa`** (with confirmation), automatically persisted to `config/ai_profiles.local.json`.
+2. **Directly via `config/ai_profiles.local.json`** (gitignored — see schema template below; public `config/ai_profiles.json` ships empty so machines without Local AI stay uncluttered):
 
 ```json
 {

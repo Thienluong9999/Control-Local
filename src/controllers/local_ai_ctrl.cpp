@@ -100,7 +100,8 @@ std::wstring system_tool_path(const wchar_t* rel_path, const wchar_t* fallback_n
     UINT n = GetSystemDirectoryW(sys_dir, static_cast<UINT>(std::size(sys_dir)));
     if (n > 0 && n < std::size(sys_dir)) {
         std::filesystem::path full = std::filesystem::path(std::wstring(sys_dir, n)) / rel_path;
-        if (std::filesystem::exists(full)) return full.wstring();
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(full, ec) && !ec) return full.wstring();
     }
     return fallback_name;
 }
@@ -390,12 +391,15 @@ bool launch_detached(const std::wstring& exe, const std::wstring& args, const st
 }
 
 bool launch_script_entry(const AiProfileEntry& p) {
-    std::filesystem::path sp(win::utf8_to_wide(p.script_path));
-    if (p.script_path.empty() || !std::filesystem::exists(sp)) return false;
+    const std::string script_utf8 = trim_ascii_ws(p.script_path);
+    std::filesystem::path sp(win::utf8_to_wide(script_utf8));
+    std::error_code ec;
+    if (script_utf8.empty() || !std::filesystem::is_regular_file(sp, ec) || ec) return false;
 
-    std::wstring work_dir = p.working_dir.empty() ? sp.parent_path().wstring() : win::utf8_to_wide(p.working_dir);
+    const std::string wd_utf8 = trim_ascii_ws(p.working_dir);
+    std::wstring work_dir = wd_utf8.empty() ? sp.parent_path().wstring() : win::utf8_to_wide(wd_utf8);
     std::string ext = win::to_lower_ascii(win::wide_to_utf8(sp.extension().wstring()));
-    std::wstring extra = win::utf8_to_wide(p.args);
+    std::wstring extra = win::utf8_to_wide(flatten_args_whitespace(p.args));
 
     if (ext == ".ps1") {
         std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File \"" + sp.wstring() + L"\"";
@@ -412,20 +416,45 @@ bool launch_script_entry(const AiProfileEntry& p) {
     return launch_detached(sp.wstring(), extra, work_dir, p.show_console);
 }
 
-void launch_companions(const AiProfilesConfig& cfg, const AiProfileEntry& p) {
-    std::wstring default_exe = win::utf8_to_wide(cfg.llama_server_exe);
+int launch_companions(const AiProfilesConfig& cfg, const AiProfileEntry& p) {
+    int skipped_or_failed = 0;
+    const std::string default_exe_utf8 = trim_ascii_ws(cfg.llama_server_exe);
     for (const auto& c : p.companions) {
-        std::wstring exe = c.exe_path.empty() ? default_exe : win::utf8_to_wide(c.exe_path);
-        if (exe.empty() || !std::filesystem::exists(exe)) continue;
-        if (!c.model_path.empty() && !std::filesystem::exists(win::utf8_to_wide(c.model_path))) continue;
-        std::wstring args;
-        if (!c.model_path.empty()) {
-            args = L"-m \"" + win::utf8_to_wide(c.model_path) + L"\" ";
+        const std::string exe_utf8 = has_non_ws(c.exe_path) ? trim_ascii_ws(c.exe_path) : default_exe_utf8;
+        if (exe_utf8.empty()) {
+            ++skipped_or_failed;
+            continue;
         }
-        args += win::utf8_to_wide(c.args);
+        std::wstring exe = win::utf8_to_wide(exe_utf8);
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(exe, ec) || ec) {
+            ++skipped_or_failed;
+            continue;
+        }
+
+        const std::string model_utf8 = trim_ascii_ws(c.model_path);
+        if (!model_utf8.empty()) {
+            std::error_code model_ec;
+            if (!std::filesystem::is_regular_file(win::utf8_to_wide(model_utf8), model_ec) || model_ec) {
+                ++skipped_or_failed;
+                continue;
+            }
+        }
+        std::wstring args;
+        if (!model_utf8.empty()) {
+            args = L"-m \"" + win::utf8_to_wide(model_utf8) + L"\"";
+        }
+        std::string flat_args = flatten_args_whitespace(c.args);
+        if (!flat_args.empty()) {
+            if (!args.empty()) args += L" ";
+            args += win::utf8_to_wide(flat_args);
+        }
         std::wstring wd = std::filesystem::path(exe).parent_path().wstring();
-        launch_detached(exe, args, wd, c.show_console);
+        if (!launch_detached(exe, args, wd, c.show_console)) {
+            ++skipped_or_failed;
+        }
     }
+    return skipped_or_failed;
 }
 
 const AiProfileEntry* find_entry_by_id(const AiProfilesConfig& cfg, const std::string& id) {
@@ -692,30 +721,37 @@ public:
             }
 
             bool ok = false;
+            int companion_failures = 0;
             if (entry->kind == "script") {
                 ok = launch_script_entry(*entry);
                 if (!ok) {
                     return {false, false, "", "Script not found or failed to launch: " + entry->script_path, ""};
                 }
             } else {
-                std::wstring llama_exe = win::utf8_to_wide(cfg.llama_server_exe);
-                if (llama_exe.empty() || !std::filesystem::exists(llama_exe)) {
-                    return {false, false, "", "llama-server.exe not configured or missing. Set it in Tab 4 -> AI Settings.", ""};
+                const std::string llama_utf8 = trim_ascii_ws(cfg.llama_server_exe);
+                std::wstring llama_exe = win::utf8_to_wide(llama_utf8);
+                std::error_code ec;
+                if (llama_utf8.empty() || !std::filesystem::is_regular_file(llama_exe, ec) || ec) {
+                    return {false, false, "", "llama-server.exe not configured or missing. Set it in Tab 3 -> GPU & Local AI -> Cài đặt AI.", ""};
                 }
-                std::wstring model_w = win::utf8_to_wide(entry->model_path);
-                if (model_w.empty() || !std::filesystem::exists(model_w)) {
+                const std::string model_utf8 = trim_ascii_ws(entry->model_path);
+                std::wstring model_w = win::utf8_to_wide(model_utf8);
+                ec.clear();
+                if (model_utf8.empty() || !std::filesystem::is_regular_file(model_w, ec) || ec) {
                     return {false, false, "", "GGUF model file not found: " + entry->model_path, ""};
                 }
                 std::wstring args = L"-m \"" + model_w + L"\"";
-                if (!entry->args.empty()) args += L" " + win::utf8_to_wide(entry->args);
-                std::wstring wd = entry->working_dir.empty()
+                std::string flat_args = flatten_args_whitespace(entry->args);
+                if (!flat_args.empty()) args += L" " + win::utf8_to_wide(flat_args);
+                const std::string wd_utf8 = trim_ascii_ws(entry->working_dir);
+                std::wstring wd = wd_utf8.empty()
                                       ? std::filesystem::path(llama_exe).parent_path().wstring()
-                                      : win::utf8_to_wide(entry->working_dir);
+                                      : win::utf8_to_wide(wd_utf8);
                 ok = launch_detached(llama_exe, args, wd, entry->show_console);
                 if (!ok) {
                     return {false, false, "", "Failed to launch llama-server.exe for " + entry->name, ""};
                 }
-                launch_companions(cfg, *entry);
+                companion_failures = launch_companions(cfg, *entry);
             }
 
             const SafetyAllowlist* allowlist_ptr = ctx_ ? &ctx_->allowlist : nullptr;
@@ -738,6 +774,9 @@ public:
                 g_idle_mins = 0.0;
             }
             std::string msg = "Launched: " + (entry->name.empty() ? entry->id : entry->name);
+            if (companion_failures > 0) {
+                msg += " (Warning: " + std::to_string(companion_failures) + " companion(s) skipped/failed to launch)";
+            }
             if (ext_running) {
                 double free_vram = (ctx_ && ctx_->get_telemetry) ? ctx_->get_telemetry().rtx_vram_free_mb : 0.0;
                 msg += " (Warning: external AI is already running — watch for port/VRAM contention";

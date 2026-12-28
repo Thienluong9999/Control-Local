@@ -159,11 +159,15 @@ bool AiBridge::classify_unknown_app(const TelemetrySnapshot& snap,
         return false;
     }
 
-    std::wstring llama_exe = win::utf8_to_wide(ai_cfg.llama_server_exe);
-    std::wstring model_path = win::utf8_to_wide(ai_cfg.classifier.model_path);
-    if (llama_exe.empty() || model_path.empty() ||
-        !std::filesystem::exists(llama_exe) || !std::filesystem::exists(model_path)) {
-        out_message = "Classifier model or llama-server.exe not configured (set a compact tool-calling GGUF in Tab 4)";
+    const std::string llama_utf8 = trim_ascii_ws(ai_cfg.llama_server_exe);
+    const std::string model_utf8 = trim_ascii_ws(ai_cfg.classifier.model_path);
+    std::wstring llama_exe = win::utf8_to_wide(llama_utf8);
+    std::wstring model_path = win::utf8_to_wide(model_utf8);
+    std::error_code ec_exe, ec_mod;
+    if (llama_utf8.empty() || model_utf8.empty() ||
+        !std::filesystem::is_regular_file(llama_exe, ec_exe) || ec_exe ||
+        !std::filesystem::is_regular_file(model_path, ec_mod) || ec_mod) {
+        out_message = "Classifier model or llama-server.exe not configured (set a compact tool-calling GGUF in Tab 3 -> GPU & Local AI -> Cài đặt AI)";
         return false;
     }
 
@@ -192,8 +196,9 @@ bool AiBridge::classify_unknown_app(const TelemetrySnapshot& snap,
 
     std::wstring cmd = L"\"" + llama_exe + L"\" -m \"" + model_path +
                        L"\" --host 127.0.0.1 --port " + std::to_wstring(port);
-    if (!ai_cfg.classifier.extra_args.empty()) {
-        cmd += L" " + win::utf8_to_wide(ai_cfg.classifier.extra_args);
+    std::string flat_extra = flatten_args_whitespace(ai_cfg.classifier.extra_args);
+    if (!flat_extra.empty()) {
+        cmd += L" " + win::utf8_to_wide(flat_extra);
     }
 
     std::wstring work_dir = std::filesystem::path(llama_exe).parent_path().wstring();
@@ -329,11 +334,15 @@ bool AiBridge::analyze_storage_candidates(const std::vector<StorageCandidate>& c
         return true;
     }
 
-    std::wstring llama_exe = win::utf8_to_wide(ai_cfg.llama_server_exe);
-    std::wstring model_path = win::utf8_to_wide(ai_cfg.classifier.model_path);
-    if (llama_exe.empty() || model_path.empty() ||
-        !std::filesystem::exists(llama_exe) || !std::filesystem::exists(model_path)) {
-        out_message = "Classifier model or llama-server.exe not configured (set a compact tool-calling GGUF in Tab 4)";
+    const std::string llama_utf8 = trim_ascii_ws(ai_cfg.llama_server_exe);
+    const std::string model_utf8 = trim_ascii_ws(ai_cfg.classifier.model_path);
+    std::wstring llama_exe = win::utf8_to_wide(llama_utf8);
+    std::wstring model_path = win::utf8_to_wide(model_utf8);
+    std::error_code ec_exe, ec_mod;
+    if (llama_utf8.empty() || model_utf8.empty() ||
+        !std::filesystem::is_regular_file(llama_exe, ec_exe) || ec_exe ||
+        !std::filesystem::is_regular_file(model_path, ec_mod) || ec_mod) {
+        out_message = "Classifier model or llama-server.exe not configured (set a compact tool-calling GGUF in Tab 3 -> GPU & Local AI -> Cài đặt AI)";
         return false;
     }
 
@@ -362,8 +371,9 @@ bool AiBridge::analyze_storage_candidates(const std::vector<StorageCandidate>& c
 
     std::wstring cmd = L"\"" + llama_exe + L"\" -m \"" + model_path +
                        L"\" --host 127.0.0.1 --port " + std::to_wstring(port);
-    if (!ai_cfg.classifier.extra_args.empty()) {
-        cmd += L" " + win::utf8_to_wide(ai_cfg.classifier.extra_args);
+    std::string flat_extra = flatten_args_whitespace(ai_cfg.classifier.extra_args);
+    if (!flat_extra.empty()) {
+        cmd += L" " + win::utf8_to_wide(flat_extra);
     }
 
     std::wstring work_dir = std::filesystem::path(llama_exe).parent_path().wstring();

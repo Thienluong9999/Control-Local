@@ -74,14 +74,15 @@ public:
             if (dir.empty()) return {false, false, "", "Missing directory path", ""};
             std::error_code ec;
             std::filesystem::path root(win::utf8_to_wide(dir));
-            if (!std::filesystem::exists(root, ec) || !std::filesystem::is_directory(root, ec)) {
+            if (!std::filesystem::is_directory(root, ec) || ec) {
                 return {false, false, "", "Directory does not exist: " + dir, ""};
             }
             nlohmann::json found = nlohmann::json::array();
             auto opts = std::filesystem::directory_options::skip_permission_denied;
             for (const auto& entry : std::filesystem::recursive_directory_iterator(root, opts, ec)) {
                 if (ec) { ec.clear(); continue; }
-                if (!entry.is_regular_file(ec)) continue;
+                std::error_code entry_ec;
+                if (!entry.is_regular_file(entry_ec) || entry_ec) continue;
                 auto ext = win::to_lower_ascii(win::wide_to_utf8(entry.path().extension().wstring()));
                 if (ext != ".exe") continue;
                 std::string fname = win::to_lower_ascii(win::wide_to_utf8(entry.path().filename().wstring()));

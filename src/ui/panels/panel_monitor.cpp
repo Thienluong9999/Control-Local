@@ -229,9 +229,10 @@ void render_panel_monitor(UiState& state, const UiSnapshotData& snap) {
                      0.0f, 100.0f, colors::Green, ImVec2(half_w - 24.0f * sc, 34.0f * sc));
     ImGui::EndChild();
 
-    // Row 3: Clean 2-card summary row (Power/Local AI + SSD)
+    // Row 3: Clean 2-card summary row (Power[/Local AI] + SSD)
+    const bool ai_configured = is_local_ai_configured(snap.ai_profiles, t);
     ImGui::BeginChild("CardPower", ImVec2(half_w, 118.0f * sc), ImGuiChildFlags_Borders);
-    ImGui::TextUnformatted("Nguồn & Local AI");
+    ImGui::TextUnformatted(ai_configured ? "Nguồn & Local AI" : "Nguồn điện");
     ImGui::Separator();
     if (!t.has_battery) {
         draw_badge("Nguồn điện (PC / AC)", colors::Green);
@@ -241,12 +242,16 @@ void render_panel_monitor(UiState& state, const UiSnapshotData& snap) {
         ImGui::Text("%d%%", t.battery_pct);
     }
     ImGui::TextDisabled("Chế độ nguồn: %s", t.active_power_plan.empty() ? "N/A" : t.active_power_plan.c_str());
-    if (t.ai_running) {
-        ImGui::PushStyleColor(ImGuiCol_Text, colors::Purple);
-        ImGui::Text("AI đang chạy: %s (rảnh %.1f phút)", t.ai_active_model.c_str(), t.ai_idle_mins);
-        ImGui::PopStyleColor();
-    } else {
-        ImGui::TextDisabled("Local AI: Đã tắt (0 MB VRAM)");
+    if (ai_configured) {
+        if (t.ai_running) {
+            ImGui::PushStyleColor(ImGuiCol_Text, colors::Purple);
+            ImGui::Text("AI đang chạy: %s (rảnh %.1f phút)", t.ai_active_model.c_str(), t.ai_idle_mins);
+            ImGui::PopStyleColor();
+        } else if (t.rtx_vram_used_mb >= 100.0) {
+            ImGui::TextDisabled("Local AI: Đã tắt (dGPU: %.0f MB app khác)", t.rtx_vram_used_mb);
+        } else {
+            ImGui::TextDisabled("Local AI: Đã tắt");
+        }
     }
     ImGui::EndChild();
 

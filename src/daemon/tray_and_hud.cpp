@@ -767,7 +767,9 @@ void TrayAndHud::show_tray_menu() {
     AppendMenuW(menu, MF_STRING | (s.mode == OperatingMode::ManualPause ? MF_CHECKED : 0), kMenuModeManual, L"Ch\u1EBF \u0111\u1ED9: Manual");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kMenuTrimRam, L"D\u1ECDn RAM ngay");
-    AppendMenuW(menu, MF_STRING, kMenuStopAi, L"T\u1EAFt nhanh Local AI");
+    if (s.ai_configured || s.telemetry.ai_running) {
+        AppendMenuW(menu, MF_STRING, kMenuStopAi, L"T\u1EAFt nhanh Local AI");
+    }
     AppendMenuW(menu, MF_STRING, kMenuToggleBg, s.bg_paused ? L"Kh\u00F4i ph\u1EE5c App ch\u1EA1y n\u1EC1n" : L"T\u1EA1m d\u1EEBng App ch\u1EA1y n\u1EC1n");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 

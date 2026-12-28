@@ -58,10 +58,11 @@ void render_settings_advanced(SettingsContext& ctx) {
 
     ImGui::Spacing();
 
+    const bool ai_configured = is_local_ai_configured(snap.ai_profiles, snap.telemetry);
     ImGui::BeginChild("AdvTrimAiCard", ImVec2(0.0f, 0.0f),
                       ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
     ImGui::PushStyleColor(ImGuiCol_Text, colors::Cyan);
-    ImGui::TextUnformatted("Dọn RAM nền & Đánh thức Local AI");
+    ImGui::TextUnformatted(ai_configured ? "Dọn RAM nền & Đánh thức Local AI" : "Dọn RAM nền");
     ImGui::PopStyleColor();
     ImGui::Separator();
 
@@ -74,24 +75,32 @@ void render_settings_advanced(SettingsContext& ctx) {
     }
     any_active |= ImGui::IsItemActive();
 
-    float wake_ram_max = (std::max)(8.0f, static_cast<float>(ram_total * 0.6));
-    ImGui::SetNextItemWidth(280.0f * sc);
-    f = std::clamp(static_cast<float>(draft.wake_ai_min_ram_free_gb), 1.5f, wake_ram_max);
-    if (ImGui::SliderFloat("Bật AI: RAM trống tối thiểu (GB)", &f, 1.5f, wake_ram_max, "%.1f GB")) {
-        draft.wake_ai_min_ram_free_gb = f;
-    }
-    any_active |= ImGui::IsItemActive();
-
-    if (vram_total > 500.0) {
-        float vram_max = static_cast<float>(vram_total);
+    auto render_wake_controls = [&]() {
+        float wake_ram_max = (std::max)(8.0f, static_cast<float>(ram_total * 0.6));
         ImGui::SetNextItemWidth(280.0f * sc);
-        f = std::clamp(static_cast<float>(draft.wake_ai_min_vram_free_mb), 500.0f, vram_max);
-        if (ImGui::SliderFloat("Bật AI: VRAM trống tối thiểu (MB)", &f, 500.0f, vram_max, "%.0f MB")) {
-            draft.wake_ai_min_vram_free_mb = f;
+        f = std::clamp(static_cast<float>(draft.wake_ai_min_ram_free_gb), 1.5f, wake_ram_max);
+        if (ImGui::SliderFloat("Bật AI: RAM trống tối thiểu (GB)", &f, 1.5f, wake_ram_max, "%.1f GB")) {
+            draft.wake_ai_min_ram_free_gb = f;
         }
         any_active |= ImGui::IsItemActive();
-    } else {
-        ImGui::TextDisabled("Bật AI: VRAM tối thiểu (không áp dụng — máy iGPU)");
+
+        if (vram_total > 500.0) {
+            float vram_max = static_cast<float>(vram_total);
+            ImGui::SetNextItemWidth(280.0f * sc);
+            f = std::clamp(static_cast<float>(draft.wake_ai_min_vram_free_mb), 500.0f, vram_max);
+            if (ImGui::SliderFloat("Bật AI: VRAM trống tối thiểu (MB)", &f, 500.0f, vram_max, "%.0f MB")) {
+                draft.wake_ai_min_vram_free_mb = f;
+            }
+            any_active |= ImGui::IsItemActive();
+        } else {
+            ImGui::TextDisabled("Bật AI: VRAM tối thiểu (không áp dụng — máy iGPU)");
+        }
+    };
+
+    if (ai_configured) {
+        render_wake_controls();
+    } else if (ImGui::CollapsingHeader("Đánh thức AI Classifier (chưa cấu hình — tùy chọn)")) {
+        render_wake_controls();
     }
     ImGui::EndChild();
 

@@ -111,40 +111,54 @@ void render_settings_general(SettingsContext& ctx) {
         draft.thermal_warn_c = thermal_f;
     }
     any_active |= ImGui::IsItemActive();
-    ImGui::Checkbox("Tự tắt Local AI khi quá nhiệt dGPU kéo dài", &draft.thermal_auto_stop_ai);
+    const bool ai_configured = is_local_ai_configured(snap.ai_profiles, snap.telemetry);
+    if (ai_configured) {
+        ImGui::Checkbox("Tự tắt Local AI khi quá nhiệt dGPU kéo dài", &draft.thermal_auto_stop_ai);
+    }
     ImGui::EndChild();
 
     ImGui::Spacing();
 
+    auto render_ai_controls = [&]() {
+        if (!ai_configured) {
+            ImGui::Checkbox("Tự tắt Local AI khi quá nhiệt dGPU kéo dài", &draft.thermal_auto_stop_ai);
+        }
+        ImGui::SetNextItemWidth(280.0f * sc);
+        float idle_f = std::clamp(static_cast<float>(draft.ai_auto_idle_mins), 5.0f, 60.0f);
+        if (ImGui::SliderFloat("Tự tắt AI khi rảnh (phút)", &idle_f, 5.0f, 60.0f, "%.0f phút")) {
+            draft.ai_auto_idle_mins = idle_f;
+        }
+        any_active |= ImGui::IsItemActive();
+        ImGui::Checkbox("Tự tắt Local AI khi rút sạc (chạy pin)", &draft.ai_stop_on_battery);
+
+        ImGui::Spacing();
+        ImGui::SetNextItemWidth(280.0f * sc);
+        float emerg_ram_f = std::clamp(static_cast<float>(draft.ai_emergency_ram_free_gb), 0.4f, 2.0f);
+        if (ImGui::SliderFloat("Ngưỡng RAM khẩn cấp khi chạy AI (GB)", &emerg_ram_f, 0.4f, 2.0f, "%.1f GB")) {
+            draft.ai_emergency_ram_free_gb = std::round(static_cast<double>(emerg_ram_f) * 10.0) * 0.1;
+        }
+        any_active |= ImGui::IsItemActive();
+
+        ImGui::SetNextItemWidth(280.0f * sc);
+        int emerg_sec = std::clamp(draft.ai_emergency_ram_sustain_sec, 2, 30);
+        if (ImGui::SliderInt("Thời gian xác nhận OOM AI trước khi xả (giây)", &emerg_sec, 2, 30, "%d giây")) {
+            draft.ai_emergency_ram_sustain_sec = emerg_sec;
+        }
+        any_active |= ImGui::IsItemActive();
+    };
+
     ImGui::BeginChild("GeneralAiIdleCard", ImVec2(0.0f, 0.0f),
                       ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
-    ImGui::PushStyleColor(ImGuiCol_Text, colors::Cyan);
-    ImGui::TextUnformatted("Local AI & Pin");
-    ImGui::PopStyleColor();
-    ImGui::Separator();
-
-    ImGui::SetNextItemWidth(280.0f * sc);
-    float idle_f = std::clamp(static_cast<float>(draft.ai_auto_idle_mins), 5.0f, 60.0f);
-    if (ImGui::SliderFloat("Tự tắt AI khi rảnh (phút)", &idle_f, 5.0f, 60.0f, "%.0f phút")) {
-        draft.ai_auto_idle_mins = idle_f;
+    if (ai_configured) {
+        ImGui::PushStyleColor(ImGuiCol_Text, colors::Cyan);
+        ImGui::TextUnformatted("Local AI & Pin");
+        ImGui::PopStyleColor();
+        ImGui::Separator();
+        render_ai_controls();
+    } else if (ImGui::CollapsingHeader("Local AI & Pin (chưa cấu hình — tùy chọn)")) {
+        ImGui::TextDisabled("Chỉ áp dụng nếu bạn có sử dụng Local AI.");
+        render_ai_controls();
     }
-    any_active |= ImGui::IsItemActive();
-    ImGui::Checkbox("Tự tắt Local AI khi rút sạc (chạy pin)", &draft.ai_stop_on_battery);
-
-    ImGui::Spacing();
-    ImGui::SetNextItemWidth(280.0f * sc);
-    float emerg_ram_f = std::clamp(static_cast<float>(draft.ai_emergency_ram_free_gb), 0.4f, 2.0f);
-    if (ImGui::SliderFloat("Ngưỡng RAM khẩn cấp khi chạy AI (GB)", &emerg_ram_f, 0.4f, 2.0f, "%.1f GB")) {
-        draft.ai_emergency_ram_free_gb = std::round(static_cast<double>(emerg_ram_f) * 10.0) * 0.1;
-    }
-    any_active |= ImGui::IsItemActive();
-
-    ImGui::SetNextItemWidth(280.0f * sc);
-    int emerg_sec = std::clamp(draft.ai_emergency_ram_sustain_sec, 2, 30);
-    if (ImGui::SliderInt("Thời gian xác nhận OOM AI trước khi xả (giây)", &emerg_sec, 2, 30, "%d giây")) {
-        draft.ai_emergency_ram_sustain_sec = emerg_sec;
-    }
-    any_active |= ImGui::IsItemActive();
     ImGui::EndChild();
 
     ctx.slider_active = any_active;

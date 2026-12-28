@@ -108,7 +108,8 @@ std::filesystem::path project_root() {
     auto dir = exe_dir();
     std::filesystem::path cur = dir;
     for (int i = 0; i < 4; ++i) {
-        if (std::filesystem::exists(cur / "config" / "rules.json")) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(cur / "config" / "rules.json", ec) && !ec) {
             return cur;
         }
         if (!cur.has_parent_path() || cur.parent_path() == cur) break;

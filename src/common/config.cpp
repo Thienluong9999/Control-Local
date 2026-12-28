@@ -60,7 +60,8 @@ RulesConfig load_rules_config(const std::filesystem::path& root) {
     RulesConfig cfg;
     auto local_path = root / "config" / "rules.local.json";
     auto base_path = root / "config" / "rules.json";
-    auto path = std::filesystem::exists(local_path) ? local_path : base_path;
+    std::error_code ec;
+    auto path = (std::filesystem::is_regular_file(local_path, ec) && !ec) ? local_path : base_path;
     if (auto j = win::read_json_file(path)) {
         try {
             cfg = j->get<RulesConfig>();
@@ -80,7 +81,8 @@ AiProfilesConfig load_ai_profiles_config(const std::filesystem::path& root) {
     AiProfilesConfig cfg;
     auto local_path = root / "config" / "ai_profiles.local.json";
     auto base_path = root / "config" / "ai_profiles.json";
-    auto path = std::filesystem::exists(local_path) ? local_path : base_path;
+    std::error_code ec;
+    auto path = (std::filesystem::is_regular_file(local_path, ec) && !ec) ? local_path : base_path;
     if (auto j = win::read_json_file(path)) {
         try {
             cfg = j->get<AiProfilesConfig>();

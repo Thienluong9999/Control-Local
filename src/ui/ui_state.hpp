@@ -224,6 +224,37 @@ public:
         cv_.notify_one();
     }
 
+    // Mutator runs under data_mtx_ against the latest ai_profiles (never call UiState methods inside mutator).
+    // Refuses to save before initial query_extras loads ai_profiles so empty startup defaults cannot wipe local config.
+    template <typename Fn>
+    bool enqueue_ai_profiles_update(Fn&& mutator, const std::string& label = "save_ai_profiles",
+                                    bool* out_not_loaded = nullptr) {
+        if (out_not_loaded) *out_not_loaded = false;
+        AiProfilesConfig updated;
+        bool not_loaded = false;
+        {
+            std::lock_guard<std::mutex> lk(data_mtx_);
+            if (!has_ai_profiles_loaded_) {
+                not_loaded = true;
+            } else {
+                updated = data_.ai_profiles;
+                if (!mutator(updated)) return false;
+                data_.ai_profiles = updated;
+                ++pending_ai_saves_;
+                publish_locked();
+            }
+        }
+        if (not_loaded) {
+            if (out_not_loaded) *out_not_loaded = true;
+            request_extras_refresh();
+            push_toast("Đang đồng bộ cấu hình AI từ dịch vụ nền — thử lại sau giây lát", false);
+            return false;
+        }
+        post_wake();
+        enqueue("save_ai_profiles", nlohmann::json(updated), label);
+        return true;
+    }
+
     void request_extras_refresh() {
         refresh_extras_now_.store(true);
         cv_.notify_one();
@@ -396,7 +427,10 @@ private:
                     data_.services = it->get<std::vector<ServiceStatus>>();
                 }
                 if (auto it = d.find("ai_profiles"); it != d.end() && it->is_object()) {
-                    it->get_to(data_.ai_profiles);
+                    has_ai_profiles_loaded_ = true;
+                    if (pending_ai_saves_ == 0) {
+                        it->get_to(data_.ai_profiles);
+                    }
                 }
                 publish_locked();
             }
@@ -407,9 +441,18 @@ private:
     }
 
     void handle_command_response(const IpcCommand& c, const nlohmann::json& resp) {
+        bool save_accounted = false;
         try {
             bool ipc_ok = resp.value("ok", false);
             if (!ipc_ok) {
+                if (c.cmd == "save_ai_profiles") {
+                    save_accounted = true;
+                    {
+                        std::lock_guard<std::mutex> lk(data_mtx_);
+                        if (pending_ai_saves_ > 0) --pending_ai_saves_;
+                    }
+                    refresh_extras_now_.store(true);
+                }
                 std::string err = resp.value("error", "Lỗi IPC");
                 push_toast(c.label + ": " + err, false);
                 return;
@@ -602,6 +645,18 @@ private:
                 return;
             }
             if (c.cmd == "save_ai_profiles") {
+                save_accounted = true;
+                {
+                    std::lock_guard<std::mutex> lk(data_mtx_);
+                    if (pending_ai_saves_ > 0) --pending_ai_saves_;
+                    if (pending_ai_saves_ == 0) {
+                        if (auto it = data.find("ai_profiles"); it != data.end() && it->is_object()) {
+                            it->get_to(data_.ai_profiles);
+                            has_ai_profiles_loaded_ = true;
+                            publish_locked();
+                        }
+                    }
+                }
                 push_toast("Đã lưu cấu hình Local AI & Extensions", true);
                 refresh_extras_now_.store(true);
                 return;
@@ -617,6 +672,13 @@ private:
                 return;
             }
         } catch (const std::exception& e) {
+            if (c.cmd == "save_ai_profiles" && !save_accounted) {
+                {
+                    std::lock_guard<std::mutex> lk(data_mtx_);
+                    if (pending_ai_saves_ > 0) --pending_ai_saves_;
+                }
+                refresh_extras_now_.store(true);
+            }
             push_toast(std::string("Lỗi phản hồi ") + c.label + ": " + e.what(), false);
         }
     }
@@ -673,8 +735,10 @@ private:
                 auto resp = client.send_request("query_extras", inc, 2000);
                 if (resp.value("ok", false)) {
                     parse_extras(resp.value("data", nlohmann::json::object()));
+                    next_extras_ms = ui_now_ms() + 5000;
+                } else {
+                    next_extras_ms = ui_now_ms() + 1000;
                 }
-                next_extras_ms = ui_now_ms() + 5000;
             }
 
             bool storage_active = storage_tab_active_.load();
@@ -721,12 +785,17 @@ private:
     mutable std::mutex data_mtx_;
     std::condition_variable first_snap_cv_;
     bool has_first_snap_ = false;
+    bool has_ai_profiles_loaded_ = false;
+    uint64_t pending_ai_saves_ = 0;
     void* notify_hwnd_ = nullptr;
     UiSnapshotData data_;
     std::shared_ptr<const UiSnapshotData> published_snap_ = std::make_shared<UiSnapshotData>();
     ToastMessage toast_;
     GameScanState game_scan_;
 };
+
+// Shared Win32 dialog helper (delay-loaded UI only)
+std::string pick_folder_dialog_win(const wchar_t* title = L"Chọn thư mục");
 
 // Panel render functions
 void render_panel_monitor(UiState& state, const UiSnapshotData& snap);

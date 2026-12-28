@@ -483,7 +483,7 @@ struct AiProfileEntry {
 };
 
 struct AiClassifierConfig {
-    bool enabled = true;
+    bool enabled = false;
     std::string model_path;
     int port = 8089;
     std::string extra_args = "-ngl 99 -c 8192 -ctk q8_0 -ctv q8_0 -fa on --temp 0.1 -n 512";
@@ -497,6 +497,137 @@ struct AiProfilesConfig {
     std::vector<AiProfileEntry> profiles;
     std::vector<AiProfileEntry> extensions;
 };
+
+inline std::string trim_ascii_ws(std::string_view s) {
+    auto is_ws = [](char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    size_t a = 0;
+    while (a < s.size() && is_ws(s[a])) ++a;
+    size_t b = s.size();
+    while (b > a && is_ws(s[b - 1])) --b;
+    return std::string(s.substr(a, b - a));
+}
+
+inline bool has_non_ws(std::string_view s) {
+    for (char c : s) {
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return true;
+    }
+    return false;
+}
+
+inline bool is_local_ai_configured(const AiProfilesConfig& cfg, const TelemetrySnapshot& snap) {
+    return has_non_ws(cfg.llama_server_exe) ||
+           has_non_ws(cfg.classifier.model_path) ||
+           !cfg.profiles.empty() ||
+           !cfg.extensions.empty() ||
+           snap.ai_running;
+}
+
+inline bool is_ai_classifier_ready(const AiProfilesConfig& cfg) {
+    return cfg.classifier.enabled &&
+           has_non_ws(cfg.llama_server_exe) &&
+           has_non_ws(cfg.classifier.model_path);
+}
+
+inline std::string flatten_args_whitespace(std::string_view args) {
+    auto is_ws = [](char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    std::string out;
+    out.reserve(args.size());
+    bool pending_space = false;
+    for (char c : args) {
+        if (is_ws(c)) {
+            if (!out.empty()) pending_space = true;
+        } else {
+            if (pending_space) {
+                out.push_back(' ');
+                pending_space = false;
+            }
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+inline int parse_port_from_args(std::string_view args) {
+    auto is_ws = [](char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    auto parse_digits = [&](std::string_view s, size_t pos) -> int {
+        while (pos < s.size() && is_ws(s[pos])) ++pos;
+        char quote = '\0';
+        if (pos < s.size() && (s[pos] == '"' || s[pos] == '\'')) {
+            quote = s[pos++];
+        }
+        if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') return 0;
+        int val = 0;
+        while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+            val = val * 10 + (s[pos] - '0');
+            if (val > 65535) return 0;
+            ++pos;
+        }
+        if (quote != '\0') {
+            if (pos >= s.size() || s[pos] != quote) return 0;
+            ++pos;
+        }
+        if (pos < s.size() && !is_ws(s[pos])) return 0;
+        return (val >= 1 && val <= 65535) ? val : 0;
+    };
+
+    for (size_t i = 0; i < args.size();) {
+        while (i < args.size() && is_ws(args[i])) ++i;
+        if (i >= args.size()) break;
+        const size_t start = i;
+        while (i < args.size() && !is_ws(args[i])) ++i;
+        std::string_view tok = args.substr(start, i - start);
+        if (tok == "--port" || tok == "-p") {
+            int p = parse_digits(args, i);
+            if (p > 0) return p;
+        } else if (tok.size() > 7 && tok.substr(0, 7) == "--port=") {
+            int p = parse_digits(tok.substr(7), 0);
+            if (p > 0) return p;
+        }
+    }
+    return 0;
+}
+
+inline bool is_secondary_gguf_shard(std::string_view filename) {
+    if (filename.size() < 20) return false;
+    auto to_low = [](char c) -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    const size_t n = filename.size();
+    const std::string_view ext = ".gguf";
+    for (size_t i = 0; i < ext.size(); ++i) {
+        if (to_low(filename[n - ext.size() + i]) != ext[i]) return false;
+    }
+    // Match trailing -NNNNN-of-MMMMM.gguf (case-insensitive)
+    size_t pos = n - ext.size();
+    int total = 0;
+    int total_digits = 0;
+    while (pos > 0 && filename[pos - 1] >= '0' && filename[pos - 1] <= '9') {
+        --pos;
+        ++total_digits;
+    }
+    if (total_digits != 5) return false;
+    for (int i = 0; i < 5; ++i) total = total * 10 + (filename[pos + i] - '0');
+    if (pos < 4 || filename[pos - 4] != '-' || to_low(filename[pos - 3]) != 'o' ||
+        to_low(filename[pos - 2]) != 'f' || filename[pos - 1] != '-') {
+        return false;
+    }
+    pos -= 4;
+    int idx_digits = 0;
+    while (pos > 0 && filename[pos - 1] >= '0' && filename[pos - 1] <= '9') {
+        --pos;
+        ++idx_digits;
+    }
+    if (idx_digits != 5 || pos == 0 || filename[pos - 1] != '-') return false;
+    int idx = 0;
+    for (int i = 0; i < 5; ++i) idx = idx * 10 + (filename[pos + i] - '0');
+    return (total >= 2 && idx >= 2 && idx <= total);
+}
 
 // JSON helpers that tolerate missing keys, null objects, and wrong types safely
 template <typename T>

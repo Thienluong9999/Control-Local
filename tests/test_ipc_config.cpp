@@ -1,4 +1,5 @@
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -40,7 +41,103 @@ int main() {
     CL_CHECK(!cfg.actions.empty());
     CL_CHECK(!cfg.ai_rules_md.empty());
     CL_CHECK(!cfg.tool_grammar_gbnf.empty());
-    CL_CHECK(!cfg.ai_profiles.profiles.empty() || !cfg.ai_profiles.extensions.empty());
+
+    // Public generic config/ai_profiles.json starts empty (optional Local AI)
+    auto base_ai_json = cl::win::read_json_file(root / "config" / "ai_profiles.json");
+    CL_CHECK(base_ai_json.has_value());
+    auto base_ai = base_ai_json->get<cl::AiProfilesConfig>();
+    CL_CHECK(base_ai.profiles.empty());
+    CL_CHECK(base_ai.extensions.empty());
+    CL_CHECK(!base_ai.classifier.enabled);
+
+    // Optional Local AI visibility helpers, port parser, and split GGUF shard filter
+    {
+        cl::TelemetrySnapshot empty_snap;
+        cl::AiClassifierConfig default_cls;
+        CL_CHECK(!default_cls.enabled);
+        CL_CHECK(!cl::is_local_ai_configured(base_ai, empty_snap));
+        CL_CHECK(!cl::is_ai_classifier_ready(base_ai));
+
+        cl::AiProfilesConfig stale_enabled = base_ai;
+        stale_enabled.classifier.enabled = true;
+        CL_CHECK(!cl::is_local_ai_configured(stale_enabled, empty_snap));
+        CL_CHECK(!cl::is_ai_classifier_ready(stale_enabled));
+
+        cl::AiProfilesConfig ws_only = base_ai;
+        ws_only.llama_server_exe = "   \t\r\n ";
+        ws_only.classifier.model_path = "   ";
+        ws_only.classifier.enabled = true;
+        CL_CHECK(!cl::is_local_ai_configured(ws_only, empty_snap));
+        CL_CHECK(!cl::is_ai_classifier_ready(ws_only));
+        CL_CHECK(cl::trim_ascii_ws(" \t abc \r\n ") == "abc");
+        CL_CHECK(!cl::has_non_ws(" \t\r\n "));
+        CL_CHECK(cl::has_non_ws(" x "));
+
+        cl::TelemetrySnapshot ext_snap;
+        ext_snap.ai_running = true;
+        CL_CHECK(cl::is_local_ai_configured(base_ai, ext_snap));
+
+        cl::AiProfilesConfig with_engine = base_ai;
+        with_engine.llama_server_exe = "C:\\ai\\llama-server.exe";
+        CL_CHECK(cl::is_local_ai_configured(with_engine, empty_snap));
+        CL_CHECK(!cl::is_ai_classifier_ready(with_engine));
+
+        with_engine.classifier.model_path = "C:\\ai\\cls.gguf";
+        CL_CHECK(!cl::is_ai_classifier_ready(with_engine));
+        with_engine.classifier.enabled = true;
+        CL_CHECK(cl::is_ai_classifier_ready(with_engine));
+
+        cl::AiProfilesConfig with_profile = base_ai;
+        cl::AiProfileEntry pe;
+        pe.id = "m1";
+        pe.name = "Model 1";
+        with_profile.profiles.push_back(pe);
+        CL_CHECK(cl::is_local_ai_configured(with_profile, empty_snap));
+
+        CL_CHECK(cl::parse_port_from_args("--host 127.0.0.1 --port 8080 -ngl 99") == 8080);
+        CL_CHECK(cl::parse_port_from_args("--port=8081 --embeddings") == 8081);
+        CL_CHECK(cl::parse_port_from_args("-p 8090") == 8090);
+        CL_CHECK(cl::parse_port_from_args("--host 127.0.0.1\r\n--port 8080\n-ngl 99") == 8080);
+        CL_CHECK(cl::parse_port_from_args("--port=8082\n-c 8192") == 8082);
+        CL_CHECK(cl::parse_port_from_args("-p\n8091") == 8091);
+        CL_CHECK(cl::parse_port_from_args("--port \"8083\"") == 8083);
+        CL_CHECK(cl::parse_port_from_args("--port=\"8084\" -c 4096") == 8084);
+        CL_CHECK(cl::parse_port_from_args("-p '8085'") == 8085);
+        CL_CHECK(cl::parse_port_from_args("--port \"8086") == 0);
+        CL_CHECK(cl::parse_port_from_args("--port 8086\"") == 0);
+        CL_CHECK(cl::parse_port_from_args("--port \"8086abc\"") == 0);
+        CL_CHECK(cl::parse_port_from_args("--host 127.0.0.1 --port 99999") == 0);
+        CL_CHECK(cl::parse_port_from_args("--host 127.0.0.1 -c 8192") == 0);
+        CL_CHECK(cl::parse_port_from_args("--port 8080abc") == 0);
+
+        CL_CHECK(cl::flatten_args_whitespace("  --host 127.0.0.1\r\n--port 8080\n\t -ngl 99  ") ==
+                 "--host 127.0.0.1 --port 8080 -ngl 99");
+        CL_CHECK(cl::flatten_args_whitespace(" \r\n\t ").empty());
+
+        CL_CHECK(!cl::is_secondary_gguf_shard("model-Q4_K_M.gguf"));
+        CL_CHECK(!cl::is_secondary_gguf_shard("Qwen-00001-of-00002.gguf"));
+        CL_CHECK(cl::is_secondary_gguf_shard("Qwen-00002-of-00002.gguf"));
+        CL_CHECK(cl::is_secondary_gguf_shard("Qwen-00003-OF-00005.GGUF"));
+        CL_CHECK(!cl::is_secondary_gguf_shard("Qwen-00001-of-00001.gguf"));
+
+        // Config loader ignores directory decoys named *.local.json
+        const auto decoy_root = std::filesystem::temp_directory_path() / "cl_test_config_decoy";
+        std::error_code ec;
+        std::filesystem::remove_all(decoy_root, ec);
+        std::filesystem::create_directories(decoy_root / "config" / "rules.local.json", ec);
+        std::filesystem::create_directories(decoy_root / "config" / "ai_profiles.local.json", ec);
+        CL_CHECK(cl::win::write_json_file_atomic(
+            decoy_root / "config" / "rules.json",
+            nlohmann::json{{"ram_warn_gb", 12.5}}));
+        CL_CHECK(cl::win::write_json_file_atomic(
+            decoy_root / "config" / "ai_profiles.json",
+            nlohmann::json{{"llama_server_exe", "fallback.exe"}, {"profiles", nlohmann::json::array()}, {"extensions", nlohmann::json::array()}}));
+        auto decoy_rules = cl::load_rules_config(decoy_root);
+        auto decoy_ai = cl::load_ai_profiles_config(decoy_root);
+        CL_CHECK(std::abs(decoy_rules.ram_warn_gb - 12.5) < 0.01);
+        CL_CHECK(decoy_ai.llama_server_exe == "fallback.exe");
+        std::filesystem::remove_all(decoy_root, ec);
+    }
 
     // 2b. Unified mode display names (wire strings unchanged)
     CL_CHECK(std::string(cl::mode_display_name(cl::OperatingMode::Auto)) == "Auto");

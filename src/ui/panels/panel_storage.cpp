@@ -33,18 +33,7 @@ std::string format_size_mb(uint64_t bytes) {
 }
 
 std::string pick_folder_dialog() {
-    BROWSEINFOW bi{};
-    bi.lpszTitle = L"Chọn thư mục để quét hoặc tìm kiếm";
-    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_NONEWFOLDERBUTTON;
-    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
-    if (!pidl) return {};
-    wchar_t path[MAX_PATH * 2]{};
-    std::string out;
-    if (SHGetPathFromIDListW(pidl, path)) {
-        out = cl::win::wide_to_utf8(path);
-    }
-    CoTaskMemFree(pidl);
-    return out;
+    return pick_folder_dialog_win(L"Chọn thư mục để quét hoặc tìm kiếm");
 }
 
 ImVec4 candidate_risk_color(const StorageCandidate& c) {
@@ -241,13 +230,17 @@ void render_panel_storage(UiState& state, const UiSnapshotData& snap) {
         }
     }
 
-    ImGui::BeginDisabled(st.candidates.empty() || st.ai_busy || busy);
+    const bool classifier_ready = is_ai_classifier_ready(snap.ai_profiles);
+    ImGui::BeginDisabled(st.candidates.empty() || st.ai_busy || busy || !classifier_ready);
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.38f, 0.24f, 0.62f, 1.0f));
     if (ImGui::Button("Phân tích mục lạ bằng AI", ImVec2(198.0f, 26.0f))) {
         state.enqueue("storage_ai_analyze", nlohmann::json::object(), "storage_ai_analyze");
     }
     ImGui::PopStyleColor();
     ImGui::EndDisabled();
+    if (!classifier_ready && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Chưa bật AI Classifier (cấu hình tùy chọn tại mục 3. GPU & Local AI nếu bạn dùng Local AI).");
+    }
 
     ImGui::SameLine();
     if (ImGui::Button("Chọn mục An toàn", ImVec2(142.0f, 26.0f))) {

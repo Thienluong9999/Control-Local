@@ -41,6 +41,7 @@ struct HudState {
     bool fps_osd_visible = false;
     bool fps_osd_preview = false;
     bool fps_osd_drag_unlocked = false;
+    bool ai_configured = false;
 };
 
 struct TrayCallbacks {
