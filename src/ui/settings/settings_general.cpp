@@ -15,6 +15,7 @@ bool is_general_dirty(const RulesConfig& draft, const RulesConfig& saved) {
            draft.thermal_auto_stop_ai != saved.thermal_auto_stop_ai ||
            diff(draft.ai_auto_idle_mins, saved.ai_auto_idle_mins) ||
            draft.ai_stop_on_battery != saved.ai_stop_on_battery ||
+           draft.ai_auto_prep_before_start != saved.ai_auto_prep_before_start ||
            diff(draft.ai_emergency_ram_free_gb, saved.ai_emergency_ram_free_gb) ||
            draft.ai_emergency_ram_sustain_sec != saved.ai_emergency_ram_sustain_sec;
 }
@@ -130,6 +131,10 @@ void render_settings_general(SettingsContext& ctx) {
         }
         any_active |= ImGui::IsItemActive();
         ImGui::Checkbox("Tự tắt Local AI khi rút sạc (chạy pin)", &draft.ai_stop_on_battery);
+        ImGui::Checkbox("Tự chuẩn bị RAM thích ứng trước khi chạy Model (.gguf)", &draft.ai_auto_prep_before_start);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Ước lượng RAM cần theo dung lượng .gguf (trừ VRAM trống); bỏ qua nếu đã đủ RAM, chỉ trim nền an toàn khi thiếu.");
+        }
 
         ImGui::Spacing();
         ImGui::SetNextItemWidth(280.0f * sc);

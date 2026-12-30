@@ -434,6 +434,7 @@ struct RulesConfig {
     bool thermal_auto_stop_ai = false;
     double ai_auto_idle_mins = 20.0;
     bool ai_stop_on_battery = true;
+    bool ai_auto_prep_before_start = true;
     bool auto_trim_bg_on_ram_critical = true;
     double bg_trim_min_mb = 40.0;
     double wake_ai_min_ram_free_gb = 5.0;
@@ -627,6 +628,62 @@ inline bool is_secondary_gguf_shard(std::string_view filename) {
     int idx = 0;
     for (int i = 0; i < 5; ++i) idx = idx * 10 + (filename[pos + i] - '0');
     return (total >= 2 && idx >= 2 && idx <= total);
+}
+
+struct AiPrepPlan {
+    double target_free_gb = 0.0;
+    double estimated_model_ram_gb = 0.0;
+    double model_file_gb = 0.0;
+    std::string source = "hardware_default"; // "explicit" | "gguf_size" | "hardware_default"
+    int level = 0;                           // 0 = skip, 1 = trim, 2 = trim + purge_standby
+};
+
+inline AiPrepPlan compute_ai_prep_plan(double ram_total_gb,
+                                       double ram_free_gb,
+                                       double vram_free_mb,
+                                       double wake_ai_min_ram_free_gb,
+                                       double required_ram_gb,
+                                       double model_file_gb,
+                                       bool elevated_installed,
+                                       bool allow_purge_standby) {
+    AiPrepPlan plan;
+    const double ram_total = (ram_total_gb > 2.0) ? ram_total_gb : 16.0;
+    const double ram_free = (ram_free_gb > 0.0) ? ram_free_gb : 0.0;
+    const double max_target = (ram_total * 0.80 > 2.0) ? (ram_total * 0.80) : 2.0;
+
+    double need_gb = 0.0;
+    if (required_ram_gb > 0.0) {
+        plan.source = "explicit";
+        plan.estimated_model_ram_gb = required_ram_gb;
+        need_gb = required_ram_gb + 1.5;
+    } else if (model_file_gb > 0.0) {
+        plan.source = "gguf_size";
+        plan.model_file_gb = model_file_gb;
+        const double offload_gb = (vram_free_mb > 768.0) ? ((vram_free_mb - 512.0) / 1024.0) : 0.0;
+        const double host_gb = (model_file_gb - offload_gb > 0.5) ? (model_file_gb - offload_gb) : 0.5;
+        plan.estimated_model_ram_gb = host_gb * 1.15;
+        need_gb = plan.estimated_model_ram_gb + 1.5;
+    } else {
+        plan.source = "hardware_default";
+        const double pct_target = ram_total * 0.45;
+        const double reserve_target = (ram_total - 6.0 > 3.0) ? (ram_total - 6.0) : 3.0;
+        const double hw_target = (pct_target < reserve_target) ? pct_target : reserve_target;
+        need_gb = (wake_ai_min_ram_free_gb > hw_target) ? wake_ai_min_ram_free_gb : hw_target;
+        plan.estimated_model_ram_gb = (need_gb > 1.5) ? (need_gb - 1.5) : need_gb;
+    }
+
+    if (need_gb < 2.0) need_gb = 2.0;
+    if (need_gb > max_target) need_gb = max_target;
+    plan.target_free_gb = need_gb;
+
+    if (ram_free >= plan.target_free_gb + 1.0) {
+        plan.level = 0;
+    } else if (ram_free < plan.target_free_gb && elevated_installed && allow_purge_standby) {
+        plan.level = 2;
+    } else {
+        plan.level = 1;
+    }
+    return plan;
 }
 
 // JSON helpers that tolerate missing keys, null objects, and wrong types safely
@@ -1159,6 +1216,7 @@ inline void to_json(nlohmann::json& j, const RulesConfig& r) {
         {"thermal_auto_stop_ai", r.thermal_auto_stop_ai},
         {"ai_auto_idle_mins", r.ai_auto_idle_mins},
         {"ai_stop_on_battery", r.ai_stop_on_battery},
+        {"ai_auto_prep_before_start", r.ai_auto_prep_before_start},
         {"auto_trim_bg_on_ram_critical", r.auto_trim_bg_on_ram_critical},
         {"bg_trim_min_mb", r.bg_trim_min_mb},
         {"wake_ai_min_ram_free_gb", r.wake_ai_min_ram_free_gb},
@@ -1191,6 +1249,7 @@ inline void from_json(const nlohmann::json& j, RulesConfig& r) {
     json_get_opt(j, "thermal_auto_stop_ai", r.thermal_auto_stop_ai);
     json_get_opt(j, "ai_auto_idle_mins", r.ai_auto_idle_mins);
     json_get_opt(j, "ai_stop_on_battery", r.ai_stop_on_battery);
+    json_get_opt(j, "ai_auto_prep_before_start", r.ai_auto_prep_before_start);
     json_get_opt(j, "auto_trim_bg_on_ram_critical", r.auto_trim_bg_on_ram_critical);
     json_get_opt(j, "bg_trim_min_mb", r.bg_trim_min_mb);
     json_get_opt(j, "wake_ai_min_ram_free_gb", r.wake_ai_min_ram_free_gb);

@@ -151,6 +151,91 @@ struct DaemonApp {
     int64_t last_spark_ms = 0;
     MlClass last_logged_class = MlClass::IdleNoop;
 
+    struct FileStamp {
+        std::wstring path;
+        int64_t mtime_ticks = 0;
+        bool exists = false;
+        bool operator==(const FileStamp& o) const {
+            return exists == o.exists && mtime_ticks == o.mtime_ticks && path == o.path;
+        }
+        bool operator!=(const FileStamp& o) const { return !(*this == o); }
+    };
+    std::mutex stamp_mtx;
+    FileStamp last_ai_profiles_stamp;
+    FileStamp last_rules_stamp;
+
+    static FileStamp query_file_stamp(const std::filesystem::path& p) {
+        FileStamp st;
+        st.path = p.wstring();
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(p, ec) && !ec) {
+            auto ft = std::filesystem::last_write_time(p, ec);
+            if (!ec) {
+                st.exists = true;
+                st.mtime_ticks = ft.time_since_epoch().count();
+            }
+        }
+        return st;
+    }
+
+    void record_ai_profiles_stamp() {
+        FileStamp st = query_file_stamp(active_ai_profiles_config_path(cfg.root));
+        std::lock_guard<std::mutex> lk(stamp_mtx);
+        last_ai_profiles_stamp = std::move(st);
+    }
+
+    void record_rules_stamp() {
+        FileStamp st = query_file_stamp(active_rules_config_path(cfg.root));
+        std::lock_guard<std::mutex> lk(stamp_mtx);
+        last_rules_stamp = std::move(st);
+    }
+
+    void maybe_hot_reload_configs() {
+        bool ai_changed = false;
+        bool rules_changed = false;
+        FileStamp cur_ai = query_file_stamp(active_ai_profiles_config_path(cfg.root));
+        FileStamp cur_rules = query_file_stamp(active_rules_config_path(cfg.root));
+        {
+            std::lock_guard<std::mutex> lk(stamp_mtx);
+            if (cur_ai != last_ai_profiles_stamp) ai_changed = true;
+            if (cur_rules != last_rules_stamp) rules_changed = true;
+        }
+        bool hud_dirty = false;
+        if (ai_changed) {
+            AiProfilesConfig reloaded;
+            if (try_load_ai_profiles_config(cfg.root, reloaded)) {
+                {
+                    std::lock_guard<std::mutex> lk(state_mtx);
+                    cfg.ai_profiles = reloaded;
+                }
+                update_configured_ai_stop_names(collect_configured_ai_stop_names(reloaded));
+                {
+                    std::lock_guard<std::mutex> lk(stamp_mtx);
+                    last_ai_profiles_stamp = cur_ai;
+                }
+                hud_dirty = true;
+            }
+        }
+        if (rules_changed) {
+            RulesConfig reloaded;
+            if (try_load_rules_config(cfg.root, reloaded)) {
+                {
+                    std::lock_guard<std::mutex> lk(state_mtx);
+                    cfg.rules = reloaded;
+                }
+                if (safety) safety->update_timeout_sec(reloaded.proposal_timeout_sec);
+                {
+                    std::lock_guard<std::mutex> lk(stamp_mtx);
+                    last_rules_stamp = cur_rules;
+                }
+                hud_dirty = true;
+            }
+        }
+        if (hud_dirty) {
+            push_hud_state_now();
+        }
+    }
+
     ActionResult run_elevated(const std::string& cmd, const nlohmann::json& extra) {
         if (!win::is_elevated_task_installed()) {
             return {false, false, "", "Elevated task 'ControlLocalElevated' is not installed. Run scripts/install_elevated_task.ps1 once.", ""};
@@ -189,6 +274,8 @@ struct DaemonApp {
     bool init() {
         cfg.root = win::project_root();
         cfg = load_config_bundle(cfg.root);
+        record_ai_profiles_stamp();
+        record_rules_stamp();
         update_configured_ai_stop_names(collect_configured_ai_stop_names(cfg.ai_profiles));
         model_path = cfg.root / "config" / "gatekeeper_model.json";
         csv_path = cfg.root / "data" / "telemetry.csv";
@@ -242,6 +329,13 @@ struct DaemonApp {
         };
         ctx->run_elevated = [this](const std::string& cmd, const nlohmann::json& extra) {
             return run_elevated(cmd, extra);
+        };
+        ctx->is_elevated_installed = [this]() {
+            std::lock_guard<std::mutex> lk(state_mtx);
+            return elevated_task_installed;
+        };
+        ctx->prepare_for_ai = [this](const nlohmann::json& params) {
+            return submit_action({"memory", "prepare_for_ai", "", params, "rule", "Auto pre-start AI RAM prep"});
         };
         ctx->is_path_safe_to_delete = [this](const std::string& raw_path, std::string& out_reason) {
             return safety->is_path_safe_to_delete(raw_path, out_reason);
@@ -850,6 +944,10 @@ struct DaemonApp {
             return nlohmann::json{{"ok", false}, {"error", err}, {"data", nlohmann::json::object()}};
         };
 
+        if (cmd == "ping") {
+            return ok_resp({{"pong", true}, {"version", "1.5.3"}});
+        }
+
         if (cmd == "get_snapshot") {
             TelemetrySnapshot snap;
             std::vector<ProcessInfo> procs;
@@ -1094,6 +1192,7 @@ struct DaemonApp {
                 sanitize_osd_config(rules.osd);
             }
             save_rules_config(cfg.root, rules);
+            record_rules_stamp();
             {
                 std::lock_guard<std::mutex> lk(state_mtx);
                 cfg.rules = rules;
@@ -1124,6 +1223,7 @@ struct DaemonApp {
             }
             RulesConfig updated = calibrate_rules_for_hardware(base, ram_total, vram_total);
             save_rules_config(cfg.root, updated);
+            record_rules_stamp();
             {
                 std::lock_guard<std::mutex> lk(state_mtx);
                 cfg.rules = updated;
@@ -1170,6 +1270,7 @@ struct DaemonApp {
             if (!save_ai_profiles_config(cfg.root, updated)) {
                 return err_resp("Failed to save config/ai_profiles.local.json");
             }
+            record_ai_profiles_stamp();
             {
                 std::lock_guard<std::mutex> lk(state_mtx);
                 cfg.ai_profiles = updated;
@@ -1177,6 +1278,47 @@ struct DaemonApp {
             update_configured_ai_stop_names(collect_configured_ai_stop_names(updated));
             push_hud_state_now();
             return ok_resp({{"ai_profiles", updated}});
+        }
+
+        if (cmd == "prepare_for_ai") {
+            nlohmann::json params = payload.is_object() ? payload : nlohmann::json::object();
+            const std::string report_tag = win::generate_id("prep");
+            params["_report_tag"] = report_tag;
+            const std::string reason = json_param(params, "reason", "Adaptive AI RAM prep");
+            ActionResult res = submit_action({"memory", "prepare_for_ai", "", params, "user", reason});
+            nlohmann::json report = take_ai_prep_report(report_tag);
+            if (!report.is_object() || report.empty()) {
+                report = {{"ok", res.ok}, {"message", res.message}};
+            } else {
+                report["ok"] = res.ok;
+                if (report.value("message", "").empty()) report["message"] = res.message;
+            }
+
+            std::string req_mode = trim_ascii_ws(json_param(params, "set_mode", ""));
+            if (!req_mode.empty()) {
+                std::string m_low = win::to_lower_ascii(req_mode);
+                if (m_low == "auto" || m_low == "gaming" || m_low == "ai_coding" || m_low == "eco" || m_low == "manual_pause") {
+                    set_mode(operating_mode_from_string(m_low));
+                    report["mode_applied"] = m_low;
+                }
+            }
+
+            std::string req_power = trim_ascii_ws(json_param(params, "set_power_plan", ""));
+            if (!req_power.empty()) {
+                std::string p_low = win::to_lower_ascii(req_power);
+                bool on_batt = false;
+                {
+                    std::lock_guard<std::mutex> lk(state_mtx);
+                    on_batt = telemetry.has_battery && telemetry.on_battery;
+                }
+                if (p_low == "high_perf" && on_batt) {
+                    report["power_skipped"] = "on_battery";
+                } else if (p_low == "high_perf" || p_low == "balanced" || p_low == "power_saver") {
+                    ActionResult pr = submit_action({"power", "set_plan", p_low, {{"plan", p_low}}, "user", "AI prep power plan"});
+                    report["power_applied"] = pr.ok ? p_low : "";
+                }
+            }
+            return ok_resp(std::move(report));
         }
 
         if (cmd == "trigger_ai_classify") {
@@ -1780,9 +1922,12 @@ struct DaemonApp {
                 last_task_check_ms = now;
                 bool installed = win::is_elevated_task_installed();
                 bool auto_on = win::is_autostart_enabled();
-                std::lock_guard<std::mutex> lk(state_mtx);
-                elevated_task_installed = installed;
-                autostart_enabled = auto_on;
+                {
+                    std::lock_guard<std::mutex> lk(state_mtx);
+                    elevated_task_installed = installed;
+                    autostart_enabled = auto_on;
+                }
+                maybe_hot_reload_configs();
             }
 
             size_t pending_n = safety->list_pending().size();

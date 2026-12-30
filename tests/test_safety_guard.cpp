@@ -91,6 +91,10 @@ int main() {
     CL_CHECK(cl::is_local_ai_process(5555, "C:\\ai\\llama-server.exe"));
     CL_CHECK(cl::is_local_ai_process(5556, "litellm.exe"));
     CL_CHECK(cl::is_local_ai_process(5557, "C:\\Ollama\\ollama.exe"));
+    CL_CHECK(cl::is_local_ai_process(5559, "C:\\LMStudio\\llmster.exe"));
+    CL_CHECK(cl::is_local_ai_process(5560, "C:\\Tools\\koboldcpp_cu12.exe"));
+    CL_CHECK(cl::is_local_ai_process(5561, "C:\\Tools\\llama-cli.exe"));
+    CL_CHECK(cl::is_local_ai_process(5562, "C:\\Tools\\tabbyapi.exe"));
     CL_CHECK(!cl::is_local_ai_process(5558, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"));
 
     // 3. user_pinned blocks non-user changes (case/slash invariant)

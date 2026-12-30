@@ -57,6 +57,7 @@ file(GLOB UI_PANEL_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui
 file(GLOB UI_SETTINGS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/settings/*.cpp")
 add_executable(ControlLocal WIN32
     src/main_app.cpp
+    src/common/cli_prep.cpp
     src/common/setup_uninstall.cpp
     src/daemon/tray_and_hud.cpp
     src/daemon/fps_overlay.cpp

@@ -23,9 +23,15 @@ namespace {
 
 constexpr const char* kBuiltinAiProcs[] = {
     "llama-server.exe",
+    "llama-cli.exe",
     "litellm.exe",
     "ollama.exe",
-    "ollama_llama_server.exe"
+    "ollama_llama_server.exe",
+    "koboldcpp.exe",
+    "koboldcpp_cu12.exe",
+    "koboldcpp_nocuda.exe",
+    "llmster.exe",
+    "tabbyapi.exe"
 };
 
 constexpr const char* kForbiddenStopNames[] = {
@@ -739,6 +745,12 @@ public:
                 ec.clear();
                 if (model_utf8.empty() || !std::filesystem::is_regular_file(model_w, ec) || ec) {
                     return {false, false, "", "GGUF model file not found: " + entry->model_path, ""};
+                }
+                if (ctx_ && ctx_->get_rules && ctx_->prepare_for_ai && ctx_->get_rules().ai_auto_prep_before_start) {
+                    ctx_->prepare_for_ai({
+                        {"model_path", model_utf8},
+                        {"allow_purge_standby", true}
+                    });
                 }
                 std::wstring args = L"-m \"" + model_w + L"\"";
                 std::string flat_args = flatten_args_whitespace(entry->args);

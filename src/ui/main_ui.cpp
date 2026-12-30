@@ -501,7 +501,7 @@ void render_sidebar(int& active_tab, size_t pending_count) {
     ImGui::PushStyleColor(ImGuiCol_Text, cl::ui::colors::Cyan);
     ImGui::TextUnformatted("  CONTROL LOCAL");
     ImGui::PopStyleColor();
-    ImGui::TextDisabled("  v1.5.2 | User-mode");
+    ImGui::TextDisabled("  v1.5.3 | User-mode");
     ImGui::Separator();
     ImGui::Spacing();
 

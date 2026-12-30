@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 
 #define CL_CHECK(expr) do { if (!(expr)) { std::cerr << "FAIL at line " << __LINE__ << ": " #expr "\n"; std::exit(1); } } while (0)
@@ -119,6 +120,71 @@ int main() {
         CL_CHECK(cl::is_secondary_gguf_shard("Qwen-00002-of-00002.gguf"));
         CL_CHECK(cl::is_secondary_gguf_shard("Qwen-00003-OF-00005.GGUF"));
         CL_CHECK(!cl::is_secondary_gguf_shard("Qwen-00001-of-00001.gguf"));
+
+        // Adaptive AI RAM prep planning across diverse machines and model sizes (v1.5.3)
+        {
+            // 16 GB machine + small 4B model (3.0 GB GGUF) with 4 GB VRAM free -> tiny host RAM needed -> skip when 8 GB free
+            auto p_small_ok = cl::compute_ai_prep_plan(16.0, 8.0, 4096.0, 3.5, 0.0, 3.0, true, true);
+            CL_CHECK(p_small_ok.source == "gguf_size");
+            CL_CHECK(p_small_ok.level == 0);
+            CL_CHECK(p_small_ok.target_free_gb <= 4.0);
+
+            // 16 GB machine + small 4B model when only 1.5 GB free -> trim/deep
+            auto p_small_low = cl::compute_ai_prep_plan(16.0, 1.5, 4096.0, 3.5, 0.0, 3.0, false, true);
+            CL_CHECK(p_small_low.level == 1);
+
+            // 24 GB machine + large 35B MoE model (16.0 GB GGUF) with 4 GB VRAM free -> needs ~16 GB -> deep when 10 GB free & elevated
+            auto p_moe = cl::compute_ai_prep_plan(24.0, 10.0, 4096.0, 5.0, 0.0, 16.0, true, true);
+            CL_CHECK(p_moe.source == "gguf_size");
+            CL_CHECK(p_moe.target_free_gb > 14.0 && p_moe.target_free_gb <= 19.2);
+            CL_CHECK(p_moe.level == 2);
+
+            // 64 GB workstation + 70B model (42.0 GB explicit) when 28 GB free -> MUST NOT skip (no hardcoded 12 GB blindspot)
+            auto p_70b = cl::compute_ai_prep_plan(64.0, 28.0, 12288.0, 8.0, 42.0, 0.0, true, true);
+            CL_CHECK(p_70b.source == "explicit");
+            CL_CHECK(p_70b.target_free_gb > 42.0 && p_70b.target_free_gb <= 51.2);
+            CL_CHECK(p_70b.level == 2);
+
+            // 8 GB machine cap: target never exceeds 80% total RAM (6.4 GB)
+            auto p_8g = cl::compute_ai_prep_plan(8.0, 2.0, 0.0, 3.0, 12.0, 0.0, false, false);
+            CL_CHECK(p_8g.target_free_gb <= 6.41);
+            CL_CHECK(p_8g.level == 1);
+
+            // Hardware default fallback (no model_path / no required_ram_gb)
+            auto p_hw_skip = cl::compute_ai_prep_plan(32.0, 22.0, 8192.0, 7.0, 0.0, 0.0, false, true);
+            CL_CHECK(p_hw_skip.source == "hardware_default");
+            CL_CHECK(p_hw_skip.level == 0);
+
+            // Split GGUF shard size estimation
+            const auto shard_dir = std::filesystem::temp_directory_path() / "cl_test_gguf_shards";
+            std::error_code sec;
+            std::filesystem::remove_all(shard_dir, sec);
+            std::filesystem::create_directories(shard_dir, sec);
+            const auto s1 = shard_dir / "Demo-00001-of-00002.gguf";
+            const auto s2 = shard_dir / "Demo-00002-of-00002.gguf";
+            const auto single = shard_dir / "Single.gguf";
+            {
+                std::ofstream f1(s1, std::ios::binary);
+                std::ofstream f2(s2, std::ios::binary);
+                std::ofstream f3(single, std::ios::binary);
+                std::string chunk(1024 * 1024, 'x'); // 1 MiB each
+                f1.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+                f2.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+                f3.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+            }
+            const double split_gb = cl::estimate_gguf_total_gb(cl::win::wide_to_utf8(s1.wstring()));
+            const double single_gb = cl::estimate_gguf_total_gb(cl::win::wide_to_utf8(single.wstring()));
+            CL_CHECK(split_gb > single_gb * 1.9 && split_gb < single_gb * 2.1);
+            CL_CHECK(cl::estimate_gguf_total_gb(cl::win::wide_to_utf8(shard_dir.wstring())) == 0.0);
+            std::filesystem::remove_all(shard_dir, sec);
+
+            // RulesConfig ai_auto_prep_before_start round-trip + default
+            cl::RulesConfig r_def = nlohmann::json::object().get<cl::RulesConfig>();
+            CL_CHECK(r_def.ai_auto_prep_before_start == true);
+            r_def.ai_auto_prep_before_start = false;
+            cl::RulesConfig r_rt = nlohmann::json(r_def).get<cl::RulesConfig>();
+            CL_CHECK(r_rt.ai_auto_prep_before_start == false);
+        }
 
         // Config loader ignores directory decoys named *.local.json
         const auto decoy_root = std::filesystem::temp_directory_path() / "cl_test_config_decoy";

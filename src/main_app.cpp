@@ -30,6 +30,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
     bool mode_install_task = false;
     bool mode_uninstall = false;
     bool mode_elevated = false;
+    bool mode_prep_ai = false;
     bool mode_ui = false;
     if (argv) {
         for (int i = 1; i < argc; ++i) {
@@ -40,6 +41,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
             }
             if (arg == "--uninstall") {
                 mode_uninstall = true;
+                break;
+            }
+            if (arg == "--prep-ai") {
+                mode_prep_ai = true;
                 break;
             }
             if (arg == "--elevated" || arg == "--from-task" || arg == "--purge-standby" ||
@@ -59,6 +64,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
     }
     if (mode_uninstall) {
         return cl::run_uninstall_main(hInstance, hPrevInstance, lpCmdLine, nCmdShow);
+    }
+    if (mode_prep_ai) {
+        return cl::run_prep_ai_main(hInstance, hPrevInstance, lpCmdLine, nCmdShow);
     }
     if (mode_elevated) {
         return cl::run_elevated_main(hInstance, hPrevInstance, lpCmdLine, nCmdShow);

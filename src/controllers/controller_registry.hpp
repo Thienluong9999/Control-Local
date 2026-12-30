@@ -35,6 +35,10 @@ struct ControllerContext {
     std::function<AiProfilesConfig()> get_ai_profiles;
     // Execute elevated command via Scheduled Task ControlLocalElevated
     std::function<ActionResult(const std::string& cmd, const nlohmann::json& extra)> run_elevated;
+    // Returns true when ControlLocalElevated Scheduled Task is installed
+    std::function<bool()> is_elevated_installed;
+    // Run adaptive memory/prepare_for_ai before launching a managed GGUF model
+    std::function<ActionResult(const nlohmann::json& params)> prepare_for_ai;
     // Validate a storage path against the immutable deletion deny-list
     std::function<bool(const std::string& raw_path, std::string& out_reason)> is_path_safe_to_delete;
     // Notify UI/daemon about thermal alert
@@ -116,5 +120,6 @@ bool is_internal_classifier_pid(uint32_t pid);
 void update_configured_ai_stop_names(const std::vector<std::string>& names);
 bool is_local_ai_running(std::string* out_active_model = nullptr);
 double get_local_ai_idle_mins();
+nlohmann::json take_ai_prep_report(const std::string& tag);
 
 } // namespace cl

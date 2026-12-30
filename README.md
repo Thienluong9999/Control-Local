@@ -10,13 +10,19 @@
 
 ## Key Features
 
-- **Single-EXE Multi-Call Design & Ultra-Low Footprint (v1.5.2):**
+- **Single-EXE Multi-Call Design & Ultra-Low Footprint (v1.5.3):**
   - Ships as **one standalone native binary: `ControlLocal.exe`** (static `/MT` CRT, zero VC++ Redistributables required), dispatching into isolated runtime roles via CLI flags (`--daemon`, `--ui`, `--elevated`, `--install-task`, `--uninstall`) while delay-loading DX11/UI DLLs:
   - **Background Daemon (`ControlLocal.exe` / `--daemon`):** idles around **~8–14 MB RAM**, **`< 0.5%` CPU idle** (ETW stopped at desktop -> `~0.03%` CPU), and **0 MiB dGPU VRAM** (headless, DX11 never loaded, zero periodic `EmptyWorkingSet` page-fault thrashing, zero periodic `schtasks.exe` spawning). Double-clicking `ControlLocal.exe` while the daemon is already running automatically opens/focuses the Dashboard.
   - **Dashboard UI (`ControlLocal.exe --ui`):** instant launch with a pre-rendered live Frame 1 (no white flash or `[OFFLINE]` blink), smooth **60 FPS VSync Flip-Model DX11** (`DXGI_SWAP_EFFECT_FLIP_DISCARD`) rendered on the **Intel/AMD integrated GPU** with event-driven idle (`MsgWaitForMultipleObjects`, **`< 0.5%` CPU** when still), and exits cleanly when closed (**0 MB retained RAM**).
   - **Elevated Helper (`ControlLocal.exe --elevated --from-task`):** runs only on demand via a 1-time Scheduled Task and exits immediately (**0 MB retained RAM**).
   - **Zero-Command First-Run Setup & Permissions Dialog:** on first launch, `ControlLocal.exe` opens a compact permissions window where you can tick **Auto-start & run in background with Windows** (~8 MB RAM, 0 MiB VRAM, no Admin needed) and optionally enable the **1-time Admin Helper** (Read-Only MFT Deep Scan, Standby Purge, and ETW FPS permission, 1 UAC prompt) — without pasting any PowerShell commands. You can re-open or toggle permissions anytime from the System Tray **`Quyền & Hệ thống`** submenu or Dashboard **`Cài đặt`**.
-- **Điểm mới v1.5.2 (Tối ưu UX Local AI tùy chọn & tích hợp nhanh):**
+- **Điểm mới v1.5.3 (Chuẩn bị RAM thích ứng theo cỡ Model, CLI `--prep-ai` & Chế độ Quản trị AI mở ngoài):**
+  - **Dọn RAM thích ứng 3 mức (`memory/prepare_for_ai`) cho mọi cỡ model & máy (8–128 GB RAM):** Không hardcode ngưỡng GB cố định. Control Local tự tính mục tiêu RAM trống theo 3 nguồn ưu tiên: (1) `required_ram_gb` do caller truyền vào, (2) tổng dung lượng file `.gguf` (tự cộng đủ shard chia mảnh `*-00001-of-0000N.gguf`) trừ phần VRAM trống có thể offload + 15% KV + 1.5 GB đệm OS, hoặc (3) mặc định theo tỷ lệ RAM máy (kẹp trần `<= 80%` tổng RAM). Chỉ hành động đúng mức cần thiết: **Mức 0 (`skip`)** nếu RAM trống đã đủ (`>= target + 1 GB`, 0 page-fault); **Mức 1 (`trim`)** dọn tiến trình nền an toàn (luôn bỏ qua foreground, game, anti-cheat, tiến trình hệ thống, AI đang chạy và app `user_pinned` trừ khi bật `trim_pinned`); **Mức 2 (`deep`)** xả thêm Standby Cache nếu vẫn thiếu và đã cài Elevated Helper (không bao giờ đóng app người dùng).
+  - **CLI 1 dòng cho mọi launcher ngoài (`ControlLocal.exe --prep-ai`):** Bất kỳ script `.bat`/`.ps1`, Ollama wrapper, LM Studio, KoboldCpp hay Neovim nào đều có thể gọi `ControlLocal.exe --prep-ai --model-path <file.gguf> --mode ai_coding --power high_perf` (hoặc `--need-ram-gb N`, `--no-standby`) để nhận 1 dòng JSON kết quả mà không cần tự code Named Pipe framing; không đổi `high_perf` khi chạy pin và thoát nhanh sau 1.5s nếu daemon chưa chạy.
+  - **Tự chuẩn bị RAM trước khi bật model `.gguf` ở Tab 3:** Tùy chọn `ai_auto_prep_before_start` (mặc định bật, chỉnh tại `Cài đặt -> Local AI & Pin`) và nút **`Chuẩn bị RAM`** 1 click ngay trên Tab 3.
+  - **Chế độ Quản trị Tài nguyên AI gọn gàng & Mở rộng bảo vệ runtime:** Khi máy chỉ dùng launcher ngoài hoặc Classifier (`profiles: []`, `extensions: []`), Tab 3 tự ẩn bảng `AiProfilesTbl` rỗng để mở rộng bảng GPU Routing và hiển thị khung giám sát tài nguyên AI gọn. Mở rộng danh sách bảo vệ & đo WDDM VRAM built-in cho `llama-server.exe`, `llama-cli.exe`, `litellm.exe`, `ollama.exe`, `ollama_llama_server.exe`, `llmster.exe` (LM Studio), `koboldcpp*.exe`, `tabbyapi.exe`.
+  - **Hot-reload cấu hình mỗi 5 giây:** Daemon tự động nạp lại `config/ai_profiles.local.json` và `config/rules.local.json` khi file thay đổi trên đĩa (chỉ áp dụng nếu JSON hợp lệ), chấm dứt lỗi stale cache khi chỉnh file từ bên ngoài.
+- **Điểm trước đó v1.5.2 (Tối ưu UX Local AI tùy chọn & tích hợp nhanh):**
   - **Gọn sạch cho máy không có Local AI:** `config/ai_profiles.json` mặc định để trống (`profiles: []`, `extensions: []`, `classifier.enabled: false`). Khi chưa cấu hình AI và không có tiến trình AI chạy ngoài, ứng dụng tự ẩn nút `Stop AI` ở Header và `Tắt nhanh Local AI` ở Tray, rút gọn card `Nguồn điện` ở Tổng quan, mở rộng bảng Phân luồng GPU ở Tab 3 (chỉ giữ 1 khung mời tùy chọn gọn nhẹ), khóa nút phân tích AI ở Tab 4 kèm tooltip, và thu gọn mục `Local AI & Pin` / đánh thức Classifier trong Cài đặt. Mọi thành phần tự xuất hiện lại ngay khi thêm profile hoặc phát hiện AI chạy ngoài.
   - **Quản lý đầy đủ trên UI (Thêm / Sửa / Nhân bản / Xóa có xác nhận):** Hỗ trợ sửa trực tiếp mọi model/script trong bảng (không cần xóa rồi thêm lại hay sửa tay JSON), nhân bản 1 click để thử nghiệm tham số khác, modal xác nhận trước khi xóa, badge cổng `:port` tự đọc từ `args`, cảnh báo `[Thiếu file]` kèm khóa nút `Chạy` khi đường dẫn hỏng, và chỉ hiện thanh thử `Phân loại AI` khi Classifier đã bật đủ cấu hình.
   - **Hộp thoại cờ lệnh dài & Tùy chọn nâng cao:** Nâng buffer `args` từ `512` byte lên `2048` byte nhiều dòng (`InputTextMultiline`, Classifier `1024` byte) để không cắt cụt lệnh MoE dài. Tích hợp 4 preset nhanh (`Tool-Calling 16K`, `Chat/Coding 32K`, `Low-VRAM MoE`, `Ollama Serve`), nút chèn nhanh cờ phổ biến, cùng mục `Tùy chọn nâng cao` chỉnh `working_dir`, `stop_processes`, `cleanup_dirs` và `companions` (RAG/embedding/reranker).
@@ -278,6 +284,25 @@ Control Local keeps personal paths out of Git. Local AI hoàn toàn **tùy chọ
 
 - **Lưu ý trạng thái Classifier:** Việc chỉ thêm model chat/code hoặc script (mà không bật Classifier) sẽ mở Chế độ đầy đủ ở Tab 3, nhưng **vẫn giữ tắt** thanh thử `Phân loại AI` ở Tab 3 và nút `Phân tích mục lạ bằng AI` ở Tab 4 cho đến khi bật đủ `enabled`, `llama_server_exe`, và `classifier.model_path`.
 - **Quay về Chế độ gọn:** Xóa hết profile/extension trong bảng Tab 3, mở `Cài đặt AI` rồi xóa trống cả `llama-server.exe` lẫn `Classifier .gguf` (và tắt nếu đang chạy). Khi lưu xong và không còn AI chạy ngoài, giao diện tự thu gọn lại.
+
+### Tích hợp nhanh với Launcher ngoài (Ollama / LM Studio / llama.cpp CLI / Script riêng)
+
+Nếu bạn đã có trình quản lý model riêng và chỉ muốn dùng Control Local để **chuẩn bị RAM thích ứng, chuyển chế độ `AI Work`, đo WDDM VRAM và bảo vệ tiến trình AI khỏi trim/EcoQoS**, bạn chỉ cần đặt 1 dòng trước lệnh khởi chạy model:
+
+```powershell
+# Ước lượng tự động theo dung lượng file .gguf (hỗ trợ cả model chia mảnh)
+# Lưu ý: trong PowerShell hãy nối ống (| Out-String hoặc | ConvertFrom-Json) để chờ lệnh chạy xong và nhận JSON
+$prep = & "ControlLocal.exe" --prep-ai --model-path "D:\Models\your-model.gguf" --mode ai_coding --power high_perf | ConvertFrom-Json
+
+# Hoặc truyền trực tiếp số GB RAM model cần (phù hợp cho Ollama / LM Studio / mọi cỡ model)
+$prep = & "ControlLocal.exe" --prep-ai --need-ram-gb 12 --mode ai_coding | ConvertFrom-Json
+
+# Trong file .bat (cmd.exe), dùng chuyển hướng để chờ đồng bộ:
+# ControlLocal.exe --prep-ai --need-ram-gb 12 --mode ai_coding > prep_result.json
+```
+
+- Lệnh trả về 1 dòng JSON gồm `action` (`skip` | `trim` | `deep`), `target_free_gb`, `ram_free_before_gb`, `ram_free_after_gb`, `freed_mb`, `standby_purged` và thoát ngay (`0` = thành công, `2` = daemon chưa chạy). Không áp dụng `high_perf` khi laptop đang chạy pin.
+- Bạn cũng có thể gọi trực tiếp qua Named Pipe `\\.\pipe\ControlLocalIPC` với lệnh `prepare_for_ai` (hoặc `execute_action` -> `memory/prepare_for_ai`).
 
 ### Cách gắn GGUF model & script
 

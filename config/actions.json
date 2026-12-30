@@ -11,6 +11,7 @@
 
     { "controller": "memory", "action": "trim_process", "default_tier": 0, "description": "Empty working set of a non-protected background process" },
     { "controller": "memory", "action": "trim_background_apps", "default_tier": 0, "description": "Trim working sets of eligible background processes above min_mb" },
+    { "controller": "memory", "action": "prepare_for_ai", "default_tier": 0, "description": "Adaptively prepare RAM headroom for a Local AI workload based on model size and hardware" },
     { "controller": "memory", "action": "purge_standby", "default_tier": 1, "description": "Purge Windows standby memory list via ControlLocal.exe --elevated" },
 
     { "controller": "power", "action": "set_plan", "default_tier": 0, "description": "Switch Windows power plan (high_perf|balanced|power_saver)" },

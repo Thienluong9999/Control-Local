@@ -94,9 +94,11 @@ void render_panel_hardware_ai(UiState& state, const UiSnapshotData& snap) {
         ImGui::EndPopup();
     }
 
-    const float gpu_table_h = ai_configured
-                                  ? (165.0f * sc)
-                                  : (std::max)(220.0f * sc, ImGui::GetContentRegionAvail().y - 230.0f * sc);
+    const bool has_ai_entries = !snap.ai_profiles.profiles.empty() || !snap.ai_profiles.extensions.empty();
+    const bool expand_gpu_table = !ai_configured || !has_ai_entries;
+    const float gpu_table_h = expand_gpu_table
+                                  ? (std::max)(210.0f * sc, ImGui::GetContentRegionAvail().y - (ai_configured ? 255.0f : 230.0f) * sc)
+                                  : (165.0f * sc);
     if (ImGui::BeginTable("GpuPrefsTable", 4,
                           ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
                           ImVec2(0.0f, gpu_table_h))) {
@@ -149,7 +151,7 @@ void render_panel_hardware_ai(UiState& state, const UiSnapshotData& snap) {
     float avail_w = ImGui::GetContentRegionAvail().x;
     float left_w = (std::max)(320.0f * sc, (avail_w - 10.0f * sc) * 0.65f);
     float right_w = (std::max)(220.0f * sc, avail_w - left_w - 10.0f * sc);
-    float bottom_h = (std::max)((ai_configured ? 260.0f : 205.0f) * sc, ImGui::GetContentRegionAvail().y - 4.0f);
+    float bottom_h = (std::max)((ai_configured && has_ai_entries ? 260.0f : 215.0f) * sc, ImGui::GetContentRegionAvail().y - 4.0f);
 
     ImGui::BeginChild("CardLocalAi", ImVec2(left_w, bottom_h), ImGuiChildFlags_Borders);
     if (!ai_configured) {
@@ -169,9 +171,11 @@ void render_panel_hardware_ai(UiState& state, const UiSnapshotData& snap) {
             import_ai_profiles_dialog(state, snap);
         }
         ImGui::Spacing();
-        ImGui::TextDisabled("Tích hợp sẵn cho llama-server (.gguf), Ollama, script .bat/.ps1 và công cụ phân loại JSON.");
+        ImGui::TextDisabled("Tích hợp sẵn cho llama-server (.gguf), Ollama, LM Studio, KoboldCpp, script .bat/.ps1 và công cụ phân loại JSON.");
     } else {
-        ImGui::TextUnformatted("Local AI & Phần mở rộng (Models / .bat / .ps1)");
+        ImGui::TextUnformatted(has_ai_entries
+                                   ? "Local AI & Phần mở rộng (Models / .bat / .ps1)"
+                                   : "Quản trị Tài nguyên Local AI (External / Classifier)");
         ImGui::Spacing();
         if (snap.telemetry.ai_managed_running && snap.telemetry.ai_external_running) {
             draw_badge("ĐANG CHẠY", colors::Purple);
@@ -214,6 +218,13 @@ void render_panel_hardware_ai(UiState& state, const UiSnapshotData& snap) {
         if (ImGui::SmallButton("Nhập JSON")) import_ai_profiles_dialog(state, snap);
         ImGui::SameLine();
         if (ImGui::SmallButton("Xuất JSON")) export_ai_profiles_dialog(state, snap.ai_profiles);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Chuẩn bị RAM")) {
+            state.enqueue_action("memory", "prepare_for_ai", "", {{"allow_purge_standby", true}}, "Chuẩn bị RAM cho AI");
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Tự động đánh giá RAM trống theo cấu hình máy và dọn app nền nếu cần (bỏ qua nếu đã đủ RAM, giữ nguyên app đang dùng & đã ghim).");
+        }
         ImGui::SameLine();
 
         ImGui::BeginDisabled(!snap.telemetry.ai_managed_running);
@@ -258,111 +269,117 @@ void render_panel_hardware_ai(UiState& state, const UiSnapshotData& snap) {
         }
 
         ImGui::Spacing();
-        const float ai_tbl_h = (std::max)(95.0f * sc, ImGui::GetContentRegionAvail().y - (classifier_ready ? 36.0f * sc : 4.0f));
-        if (ImGui::BeginTable("AiProfilesTbl", 4,
-                              ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
-                              ImVec2(0.0f, ai_tbl_h))) {
-            ImGui::TableSetupScrollFreeze(0, 1);
-            ImGui::TableSetupColumn("Bật", ImGuiTableColumnFlags_WidthFixed, 40.0f * sc);
-            ImGui::TableSetupColumn("Tên Model / Extension", ImGuiTableColumnFlags_WidthStretch, 2.1f);
-            ImGui::TableSetupColumn("Loại", ImGuiTableColumnFlags_WidthFixed, 62.0f * sc);
-            ImGui::TableSetupColumn("Thao tác", ImGuiTableColumnFlags_WidthFixed, 288.0f * sc);
-            ImGui::TableHeadersRow();
+        if (!has_ai_entries) {
+            ImGui::TextWrapped("Chế độ giám sát tài nguyên: không có profile nội bộ — bảo vệ tự động cho llama-server, Ollama, LM Studio (llmster), KoboldCpp, LiteLLM.");
+            ImGui::TextDisabled("CLI 1 dòng cho script ngoài: ControlLocal.exe --prep-ai --model-path <file.gguf> --mode ai_coding");
+            ImGui::Spacing();
+        } else {
+            const float ai_tbl_h = (std::max)(95.0f * sc, ImGui::GetContentRegionAvail().y - (classifier_ready ? 36.0f * sc : 4.0f));
+            if (ImGui::BeginTable("AiProfilesTbl", 4,
+                                  ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
+                                  ImVec2(0.0f, ai_tbl_h))) {
+                ImGui::TableSetupScrollFreeze(0, 1);
+                ImGui::TableSetupColumn("Bật", ImGuiTableColumnFlags_WidthFixed, 40.0f * sc);
+                ImGui::TableSetupColumn("Tên Model / Extension", ImGuiTableColumnFlags_WidthStretch, 2.1f);
+                ImGui::TableSetupColumn("Loại", ImGuiTableColumnFlags_WidthFixed, 62.0f * sc);
+                ImGui::TableSetupColumn("Thao tác", ImGuiTableColumnFlags_WidthFixed, 288.0f * sc);
+                ImGui::TableHeadersRow();
 
-            auto render_entries = [&](const std::vector<AiProfileEntry>& list, bool is_ext) {
-                for (size_t i = 0; i < list.size(); ++i) {
-                    const auto& e = list[i];
-                    std::string file_err;
-                    const bool file_ok = ai_entry_file_ok(e, snap.ai_profiles, &file_err);
-                    const int port = parse_port_from_args(e.args);
+                auto render_entries = [&](const std::vector<AiProfileEntry>& list, bool is_ext) {
+                    for (size_t i = 0; i < list.size(); ++i) {
+                        const auto& e = list[i];
+                        std::string file_err;
+                        const bool file_ok = ai_entry_file_ok(e, snap.ai_profiles, &file_err);
+                        const int port = parse_port_from_args(e.args);
 
-                    ImGui::TableNextRow();
-                    ImGui::PushID((is_ext ? 1000 : 0) + static_cast<int>(i));
+                        ImGui::TableNextRow();
+                        ImGui::PushID((is_ext ? 1000 : 0) + static_cast<int>(i));
 
-                    ImGui::TableSetColumnIndex(0);
-                    bool en = e.enabled;
-                    if (ImGui::Checkbox("##en", &en)) {
-                        const std::string target_id = e.id;
-                        const size_t fallback_idx = i;
-                        state.enqueue_ai_profiles_update([is_ext, target_id, fallback_idx, en](AiProfilesConfig& updated) {
-                            auto& vec = is_ext ? updated.extensions : updated.profiles;
-                            size_t idx = target_id.empty() ? fallback_idx : vec.size();
-                            if (!target_id.empty()) {
-                                for (size_t k = 0; k < vec.size(); ++k) {
-                                    if (vec[k].id == target_id) {
-                                        idx = k;
-                                        break;
+                        ImGui::TableSetColumnIndex(0);
+                        bool en = e.enabled;
+                        if (ImGui::Checkbox("##en", &en)) {
+                            const std::string target_id = e.id;
+                            const size_t fallback_idx = i;
+                            state.enqueue_ai_profiles_update([is_ext, target_id, fallback_idx, en](AiProfilesConfig& updated) {
+                                auto& vec = is_ext ? updated.extensions : updated.profiles;
+                                size_t idx = target_id.empty() ? fallback_idx : vec.size();
+                                if (!target_id.empty()) {
+                                    for (size_t k = 0; k < vec.size(); ++k) {
+                                        if (vec[k].id == target_id) {
+                                            idx = k;
+                                            break;
+                                        }
                                     }
                                 }
-                            }
-                            if (idx >= vec.size()) return false;
-                            vec[idx].enabled = en;
-                            return true;
-                        });
-                    }
+                                if (idx >= vec.size()) return false;
+                                vec[idx].enabled = en;
+                                return true;
+                            });
+                        }
 
-                    ImGui::TableSetColumnIndex(1);
-                    ImGui::TextUnformatted(e.name.empty() ? e.id.c_str() : e.name.c_str());
-                    bool name_hovered = ImGui::IsItemHovered();
-                    if (port > 0) {
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::TextUnformatted(e.name.empty() ? e.id.c_str() : e.name.c_str());
+                        bool name_hovered = ImGui::IsItemHovered();
+                        if (port > 0) {
+                            ImGui::SameLine();
+                            ImGui::TextDisabled(":%d", port);
+                            name_hovered |= ImGui::IsItemHovered();
+                        }
+                        if (!file_ok) {
+                            ImGui::SameLine();
+                            draw_badge("Thiếu file", colors::Red);
+                            name_hovered |= ImGui::IsItemHovered();
+                        }
+                        if (name_hovered) {
+                            const std::string& p = (e.kind == "script") ? e.script_path : e.model_path;
+                            ImGui::SetTooltip("%s%s%s",
+                                              p.empty() ? "(Chưa gắn đường dẫn)" : p.c_str(),
+                                              file_ok ? "" : "\nLỗi: ",
+                                              file_ok ? "" : file_err.c_str());
+                        }
+
+                        ImGui::TableSetColumnIndex(2);
+                        draw_badge(e.kind == "script" ? "Script" : "GGUF", e.kind == "script" ? colors::Cyan : colors::Purple);
+
+                        ImGui::TableSetColumnIndex(3);
+                        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f * sc, 2.0f * sc));
+                        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f * sc, 4.0f * sc));
+                        ImGui::BeginDisabled(!e.enabled || !file_ok);
+                        if (ImGui::SmallButton("Chạy")) {
+                            state.enqueue_action("local_ai", "start_profile", e.id, {{"profile_id", e.id}}, "Start " + e.name);
+                        }
+                        ImGui::EndDisabled();
+                        if (!file_ok && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                            ImGui::SetTooltip("%s", file_err.c_str());
+                        }
                         ImGui::SameLine();
-                        ImGui::TextDisabled(":%d", port);
-                        name_hovered |= ImGui::IsItemHovered();
-                    }
-                    if (!file_ok) {
+                        if (ImGui::SmallButton("Sửa")) {
+                            begin_edit_profile(editor, e, is_ext, i);
+                        }
                         ImGui::SameLine();
-                        draw_badge("Thiếu file", colors::Red);
-                        name_hovered |= ImGui::IsItemHovered();
+                        if (ImGui::SmallButton("Nhân bản")) {
+                            begin_clone_profile(editor, e, snap.ai_profiles);
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Xuất")) {
+                            export_single_ai_entry_dialog(state, e);
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Xóa")) {
+                            delete_confirm.open_req = true;
+                            delete_confirm.is_ext = is_ext;
+                            delete_confirm.target_id = e.id;
+                            delete_confirm.fallback_index = i;
+                            delete_confirm.display_name = e.name.empty() ? e.id : e.name;
+                        }
+                        ImGui::PopStyleVar(2);
+                        ImGui::PopID();
                     }
-                    if (name_hovered) {
-                        const std::string& p = (e.kind == "script") ? e.script_path : e.model_path;
-                        ImGui::SetTooltip("%s%s%s",
-                                          p.empty() ? "(Chưa gắn đường dẫn)" : p.c_str(),
-                                          file_ok ? "" : "\nLỗi: ",
-                                          file_ok ? "" : file_err.c_str());
-                    }
-
-                    ImGui::TableSetColumnIndex(2);
-                    draw_badge(e.kind == "script" ? "Script" : "GGUF", e.kind == "script" ? colors::Cyan : colors::Purple);
-
-                    ImGui::TableSetColumnIndex(3);
-                    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f * sc, 2.0f * sc));
-                    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f * sc, 4.0f * sc));
-                    ImGui::BeginDisabled(!e.enabled || !file_ok);
-                    if (ImGui::SmallButton("Chạy")) {
-                        state.enqueue_action("local_ai", "start_profile", e.id, {{"profile_id", e.id}}, "Start " + e.name);
-                    }
-                    ImGui::EndDisabled();
-                    if (!file_ok && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                        ImGui::SetTooltip("%s", file_err.c_str());
-                    }
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton("Sửa")) {
-                        begin_edit_profile(editor, e, is_ext, i);
-                    }
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton("Nhân bản")) {
-                        begin_clone_profile(editor, e, snap.ai_profiles);
-                    }
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton("Xuất")) {
-                        export_single_ai_entry_dialog(state, e);
-                    }
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton("Xóa")) {
-                        delete_confirm.open_req = true;
-                        delete_confirm.is_ext = is_ext;
-                        delete_confirm.target_id = e.id;
-                        delete_confirm.fallback_index = i;
-                        delete_confirm.display_name = e.name.empty() ? e.id : e.name;
-                    }
-                    ImGui::PopStyleVar(2);
-                    ImGui::PopID();
-                }
-            };
-            render_entries(snap.ai_profiles.profiles, false);
-            render_entries(snap.ai_profiles.extensions, true);
-            ImGui::EndTable();
+                };
+                render_entries(snap.ai_profiles.profiles, false);
+                render_entries(snap.ai_profiles.extensions, true);
+                ImGui::EndTable();
+            }
         }
 
         if (classifier_ready) {

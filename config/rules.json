@@ -15,6 +15,7 @@
   "thermal_auto_stop_ai": false,
   "ai_auto_idle_mins": 20.0,
   "ai_stop_on_battery": true,
+  "ai_auto_prep_before_start": true,
   "auto_trim_bg_on_ram_critical": true,
   "bg_trim_min_mb": 40.0,
   "wake_ai_min_ram_free_gb": 5.0,
